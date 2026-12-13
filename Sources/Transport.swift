@@ -160,31 +160,22 @@ final class Session {
   let wire: Wire
   let tx: SymmetricKey, rx: SymmetricKey
   private var sent: UInt64 = 0, received: UInt64 = 0
-  let code: String
   init(_ wire: Wire, identity: Curve25519.KeyAgreement.PrivateKey, peer: Data, host: Bool) throws {
     self.wire = wire
     let other = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peer)
     let shared = try identity.sharedSecretFromKeyAgreement(with: other)
     let local = identity.publicKey.rawRepresentation
-    // Commit before revealing randomness so neither endpoint can choose the
-    // comparison code after seeing the other endpoint's challenge.
+    // Fresh per-connection challenges under the per-launch key agreement.
     let mine = randomData(32)
-    try wire.send(Data(SHA256.hash(data: local + mine)))
-    let commitment = try wire.readExactly(32)
     try wire.send(mine)
     let theirs = try wire.readExactly(32)
-    guard Data(SHA256.hash(data: peer + theirs)) == commitment else { throw Fault.invalid }
-    var context = Data("DSS2".utf8)
+    var context = Data("DSS3".utf8)
     context.append(host ? local + peer : peer + local)
     context.append(host ? mine + theirs : theirs + mine)
     func derive(_ role: String) -> SymmetricKey {
       shared.hkdfDerivedSymmetricKey(
         using: SHA256.self, salt: context, sharedInfo: Data(role.utf8), outputByteCount: 32)
     }
-    let number =
-      derive("compare").withUnsafeBytes { Int($0.loadUnaligned(as: UInt32.self).bigEndian) }
-      % 1_000_000
-    code = String(format: "%06d", number)
     tx = derive(host ? "display" : "input")
     rx = derive(host ? "input" : "display")
     try send(Data("ready".utf8))

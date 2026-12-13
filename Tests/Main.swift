@@ -25,7 +25,7 @@ func pair(_ wrong: Bool = false) throws {
       precondition(!wrong)
       let msg = try peer.receive(limit: 128)
       precondition(msg == Data([1, 2, 3]))
-      try peer.send(Data(peer.code.utf8))
+      try peer.send(Data([4, 5]))
       try a.send(Data([0, 0, 0, 29]) + randomData(29))
     } catch { precondition(wrong) }
   }
@@ -35,8 +35,8 @@ func pair(_ wrong: Bool = false) throws {
     let peer = try Session(
       b, identity: second, peer: first.publicKey.rawRepresentation, host: false)
     try peer.send(Data([1, 2, 3]))
-    let response = try peer.receive(limit: 6)
-    precondition(response == Data(peer.code.utf8))
+    let response = try peer.receive(limit: 2)
+    precondition(response == Data([4, 5]))
     rejects { _ = try peer.receive(limit: 20) }
     a.stop()
     rejects { _ = try peer.receive(limit: 10) }
@@ -89,12 +89,22 @@ func pixels() throws {
 @main struct Tests {
   static func main() throws {
     signal(SIGPIPE, SIG_IGN)
-    precondition(!Beacon(service: "DSS2", name: "", model: "desktopcomputer", key: Data()).valid)
     precondition(
-      !Beacon(service: "DSS2", name: "Example", model: "unknown", key: randomData(32)).valid)
+      !Beacon(
+        role: .main, ready: true, service: "DSS3", name: "", model: "desktopcomputer", key: Data()
+      ).valid)
+    precondition(
+      !Beacon(
+        role: .main, ready: true, service: "DSS3", name: "Example", model: "unknown",
+        key: randomData(32)
+      ).valid)
+    precondition(Role.main.canView(.secondary))
+    precondition(
+      !Role.secondary.canView(.main) && !Role.main.canView(.main)
+        && !Role.secondary.canView(.secondary))
     try pair()
     try pair(true)
-    print("PASS discovery validation, pairing codes, mutual authentication, corruption, disconnect")
+    print("PASS discovery validation, roles, mutual authentication, corruption, disconnect")
     try inputs()
     print("PASS pointer, key, drag, scroll axes, phases, momentum, invalid ranges")
     try pixels()

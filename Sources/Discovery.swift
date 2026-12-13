@@ -3,16 +3,18 @@ import CryptoKit
 import SystemConfiguration
 
 struct Beacon: Codable, Equatable {
+  let role: Role
+  let ready: Bool
   let service: String
   let name: String
   let model: String
   let key: Data
   var valid: Bool {
-    service == "DSS2" && key.count == 32 && !name.isEmpty && name.count <= 64
+    service == "DSS3" && key.count == 32 && !name.isEmpty && name.count <= 64
       && name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
       && ["macmini", "laptopcomputer", "desktopcomputer"].contains(model)
   }
-  static func local(_ key: Data) -> Beacon {
+  static func local(_ key: Data, role: Role, ready: Bool) -> Beacon {
     let raw = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "Mac"
     let name = String(raw.components(separatedBy: .controlCharacters).joined().prefix(64))
     let model =
@@ -20,7 +22,9 @@ struct Beacon: Codable, Equatable {
       ? "macmini"
       : (CGDisplayIsBuiltin(CGMainDisplayID()) != 0
         || name.localizedCaseInsensitiveContains("MacBook") ? "laptopcomputer" : "desktopcomputer")
-    return Beacon(service: "DSS2", name: name.isEmpty ? "Mac" : name, model: model, key: key)
+    return Beacon(
+      role: role, ready: ready, service: "DSS3", name: name.isEmpty ? "Mac" : name, model: model,
+      key: key)
   }
 }
 
@@ -37,14 +41,15 @@ final class Discovery {
   private var lastSent = Date.distantPast
   private var packet = Data()
   private(set) var peer: Peer?
-  var available: Bool { listener != nil }
+  var available: Bool { udp != nil }
+  var publishedReady: Bool?
   func reset() {
     listener = nil
     udp = nil
     ip = ""
     peer = nil
   }
-  func poll() throws {
+  func poll(_ role: Role, ready: Bool) throws {
     guard let local = try? bridgeAddress() else {
       reset()
       throw Fault.bridge
@@ -65,12 +70,18 @@ final class Discovery {
         p.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(sock, $0, 16) }
       }
       guard result == 0 else { throw Fault.busy }
-      packet = try JSONEncoder().encode(Beacon.local(identity.publicKey.rawRepresentation))
-      listener = try Wire.connect(local, listen: true)
+      publishedReady = nil
+      if role == .secondary { listener = try Wire.connect(local, listen: true) }
       udp = channel
       ip = local
     }
     guard let udp else { return }
+    if publishedReady != ready {
+      packet = try JSONEncoder().encode(
+        Beacon.local(identity.publicKey.rawRepresentation, role: role, ready: ready))
+      publishedReady = ready
+      lastSent = .distantPast
+    }
     if Date().timeIntervalSince(lastSent) > 0.85 {
       var dest = try address("255.255.255.255", 49378)
       _ = packet.withUnsafeBytes { bytes in
