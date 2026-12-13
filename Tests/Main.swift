@@ -1,0 +1,103 @@
+import AppKit
+import CryptoKit
+import Foundation
+
+func rejects(_ test: () throws -> Void) {
+  do {
+    try test()
+    fatalError("Expected rejection")
+  } catch {}
+}
+func pair(_ wrong: Bool = false) throws {
+  var fds: [Int32] = [-1, -1]
+  precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+  let a = Wire(fd: fds[0])
+  let b = Wire(fd: fds[1])
+  let first = Curve25519.KeyAgreement.PrivateKey()
+  let second = Curve25519.KeyAgreement.PrivateKey()
+  let fake = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+  let done = DispatchSemaphore(value: 0)
+  DispatchQueue.global().async {
+    defer { done.signal() }
+    do {
+      let peer = try Session(
+        a, identity: first, peer: wrong ? fake : second.publicKey.rawRepresentation, host: true)
+      precondition(!wrong)
+      let msg = try peer.receive(limit: 128)
+      precondition(msg == Data([1, 2, 3]))
+      try peer.send(Data(peer.code.utf8))
+      try a.send(Data([0, 0, 0, 29]) + randomData(29))
+    } catch { precondition(wrong) }
+  }
+  if wrong {
+    rejects { _ = try Session(b, identity: second, peer: fake, host: false) }
+  } else {
+    let peer = try Session(
+      b, identity: second, peer: first.publicKey.rawRepresentation, host: false)
+    try peer.send(Data([1, 2, 3]))
+    let response = try peer.receive(limit: 6)
+    precondition(response == Data(peer.code.utf8))
+    rejects { _ = try peer.receive(limit: 20) }
+    a.stop()
+    rejects { _ = try peer.receive(limit: 10) }
+  }
+  precondition(done.wait(timeout: .now() + 3) == .success)
+}
+func inputs() throws {
+  let bounds = CGRect(x: -2560, y: 0, width: 2560, height: 1440)
+  for kind: Input.Kind in [.down, .up, .move, .drag, .scroll, .keyUp, .keyDown, .flags] {
+    let before = Input(kind: kind, x: 0.5, y: 0.25, dx: 7, dy: -22, phase: 2, momentum: 1)
+    let after = try JSONDecoder().decode(Input.self, from: JSONEncoder().encode(before))
+    let event = after.event(in: bounds)!
+    if kind == .scroll {
+      precondition(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == -22)
+      precondition(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 7)
+      precondition(event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 1)
+      precondition(event.getIntegerValueField(.scrollWheelEventScrollPhase) == 2)
+    }
+    if kind == .down || kind == .scroll {
+      precondition(event.location == CGPoint(x: -1280, y: 360))
+    }
+  }
+  precondition(!Input(kind: .down, x: 2).valid && !Input(kind: .scroll, dy: .infinity).valid)
+  precondition(Input(kind: .down, button: 1).event(in: bounds)?.type == .rightMouseDown)
+  precondition(Input(kind: .drag, button: 0).event(in: bounds)?.type == .leftMouseDragged)
+}
+func pixels() throws {
+  let frame = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 64)
+  let out = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 64)
+  defer {
+    frame.deallocate()
+    out.deallocate()
+  }
+  let enc = Encoder()
+  let dec = Decoder()
+  rejects { try dec.decode(Data(count: 4 * bands), into: out) }
+  memset(frame, 0x2f, frameBytes)
+  for i in 0..<6 {
+    if i == 2 { arc4random_buf(frame + bandBytes, bandBytes) }
+    if i == 3 { arc4random_buf(frame, frameBytes) }
+    if i == 4 { memset(frame + frameBytes - 1, 143, 1) }
+    let packet = enc.encode(frame)
+    if i == 1 || i == 5 { precondition(packet.count == bands * 4) }
+    try dec.decode(packet, into: out)
+    precondition(memcmp(frame, out, frameBytes) == 0)
+    rejects { try dec.decode(packet.dropLast(), into: out) }
+  }
+  rejects { try dec.decode(Data(repeating: 255, count: 100), into: out) }
+}
+@main struct Tests {
+  static func main() throws {
+    signal(SIGPIPE, SIG_IGN)
+    precondition(!Beacon(service: "DSS2", name: "", model: "desktopcomputer", key: Data()).valid)
+    precondition(
+      !Beacon(service: "DSS2", name: "Example", model: "unknown", key: randomData(32)).valid)
+    try pair()
+    try pair(true)
+    print("PASS discovery validation, pairing codes, mutual authentication, corruption, disconnect")
+    try inputs()
+    print("PASS pointer, key, drag, scroll axes, phases, momentum, invalid ranges")
+    try pixels()
+    print("PASS lossless 5K, reuse, noise, last pixel, truncation and invalid lengths")
+  }
+}
