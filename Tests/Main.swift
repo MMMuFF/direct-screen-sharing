@@ -148,6 +148,7 @@ func pixels() throws {
     try inputs()
     print("PASS pointer, key, drag, scroll axes, phases, momentum, invalid ranges")
     try streamingTests()
+    maintenanceTests()
     try tileTests()
     try pixels()
     print("PASS lossless 5K, reuse, noise, last pixel, truncation and invalid lengths")

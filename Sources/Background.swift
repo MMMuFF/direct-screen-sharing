@@ -33,6 +33,10 @@ extension Controller: NSMenuDelegate {
       menu.items.last?.state = status == .enabled ? .on : .off
     }
     if idle && !blocked { add("Change Mac Role…", #selector(choose)) }
+    if let updates {
+      menu.addItem(.separator())
+      updates.addItems(to: menu)
+    }
     menu.addItem(.separator())
     add("Quit Direct Screen Sharing", #selector(quit))
   }
@@ -72,6 +76,7 @@ extension Controller: NSMenuDelegate {
   }
   func setPaused(_ paused: Bool) {
     recovery.paused = paused
+    if paused { discardReconnectState() }
     UserDefaults.standard.set(paused, forKey: "paused")
     if !paused { recovery.connected() }
   }

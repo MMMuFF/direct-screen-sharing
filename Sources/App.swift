@@ -85,6 +85,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var blocked = false
   var recovery = Recovery()
   var statusItem: NSStatusItem?
+  var updates: Updates?
+  var relaunch = RelaunchState.consume()
+  var sleeping = false
+  var reconnectWindow: NSWindow?
+  var reconnectDeadline: TimeInterval?
+  var displayDeadline: TimeInterval?
   var sessionActivity: NSObjectProtocol?
   var hiddenViewer = false
   var control = NSButton(checkboxWithTitle: "Allow keyboard and mouse", target: nil, action: nil)
@@ -103,6 +109,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return menu
     }
     let main = submenu("Direct Screen Sharing")
+    updates = Updates(
+      canRestart: { [weak self] in self?.safeToRestart ?? false },
+      saveState: { [weak self] in self?.prepareForUpdate() })
+    updates?.addItems(to: main)
+    if updates != nil { main.addItem(.separator()) }
     main.addItem(
       withTitle: "Change Mac Role…", action: #selector(choose), keyEquivalent: ","
     ).target = self
@@ -141,13 +152,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     ])
     installMenu()
     restorePairing()
+    if pairing != nil { hiddenViewer = relaunch?.hidden ?? false }
     if !blocked {
       registerLogin()
       if role == nil { choose() } else { home() }
-      if pairing == nil || configuring || NSApp.isActive { showApp() }
+      if pairing == nil || configuring || (relaunch == nil && NSApp.isActive) { showApp() }
     }
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(screenAsleep), name: NSWorkspace.screensDidSleepNotification,
+      object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(screenAwake), name: NSWorkspace.screensDidWakeNotification,
+      object: nil)
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(sessionAvailable),
       name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
@@ -391,12 +409,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationDidBecomeActive(_ note: Notification) { refreshAccess() }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
+    relaunch = nil
     hiddenViewer = false
     if let viewer {
       viewer.win.makeKeyAndOrderFront(nil)
       viewer.win.makeFirstResponder(viewer.surface)
       viewer.surface.needsLayout = true
       viewer.surface.layoutSubtreeIfNeeded()
+    } else if let reconnectWindow {
+      reconnectWindow.makeKeyAndOrderFront(nil)
     } else {
       refreshAccess()
       window.makeKeyAndOrderFront(nil)
@@ -416,6 +437,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     recovery.connected()
   }
   func tick() {
+    expireReconnectState()
     guard !blocked, !choosing, let role else { return }
     if Date().timeIntervalSince(checkedAt) > 0.75 { refreshAccess() }
     do { try discovery.poll(role, ready: !configuring && !recovery.paused) } catch {
@@ -426,6 +448,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
     }
     if !idle {
+      viewer?.reportActivity(away: viewerAway)
       // TCP keepalives detect a lost cable even when the desktop is still.
       // Discovery packets can be delayed while either app is in the background.
       if host?.stalled == true {
@@ -554,6 +577,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       end("The viewer disconnected.")
       return
     }
+    displayDeadline = nil
     host = Host(session: session, control: control)
     host?.run()
   }
@@ -572,7 +596,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
           guard self.savePair(peer, control: answer == Data([1])) else { return }
           self.heading("Opening display…", peer.info.name, model: peer.info.model)
           self.row([self.button("Cancel", #selector(self.cancel))])
-          do { self.viewer = try Viewer(session, control: answer == Data([1])) } catch {
+          do {
+            self.viewer = try Viewer(
+              session, control: answer == Data([1]), reusing: self.reconnectWindow)
+            self.reconnectWindow = nil
+            self.reconnectDeadline = nil
+          } catch {
             self.end(error.localizedDescription)
           }
         }
@@ -592,9 +621,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let old = active
     active = nil
     old?.wire.stop()
-    host?.stop()
+    let reconnecting = pairing != nil && !recovery.paused
+    if let host {
+      host.stop(keepDisplay: reconnecting)
+      if reconnecting { displayDeadline = ProcessInfo.processInfo.systemUptime + 30 }
+    }
     host = nil
-    viewer?.stop()
+    if let viewer, reconnecting, viewer.win.isVisible, !hiddenViewer {
+      keepWindow(viewer)
+    } else {
+      viewer?.stop()
+    }
     viewer = nil
     request = nil
     statusItem?.button?.image = NSImage(
@@ -614,6 +651,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.makeKeyAndOrderFront(nil)
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if sender === reconnectWindow { hiddenViewer = true }
     if waiting && pairing == nil { cancel() }
     sender.orderOut(nil)
     return false
@@ -623,6 +661,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     generation += 1
     active?.wire.stop()
     host?.stop()
+    viewer?.stop()
+    discardReconnectState()
   }
 }
 @main struct App {

@@ -7,6 +7,7 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
   let session: Session
   let controlEnabled: Bool
   let control = Control()
+  var viewerActivity = ViewerActivity()
   let display: CGDirectDisplayID
   var stream: SCStream?
   private lazy var legacy = Encoder()
@@ -169,6 +170,13 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
           if try mailbox.acknowledge() { scheduleSend() }
           continue
         }
+        if session.tileRate != nil, packet == ViewerActivity.busy || packet == ViewerActivity.away {
+          let now = ProcessInfo.processInfo.systemUptime
+          DispatchQueue.main.async {
+            _ = self.viewerActivity.receive(packet, at: now)
+          }
+          continue
+        }
         guard controlEnabled else { continue }
         let m = try JSONDecoder().decode(Input.self, from: packet)
         guard m.valid else { throw Fault.invalid }
@@ -181,12 +189,12 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
       }
     } catch { report(self.session, error.localizedDescription) }
   }
-  func stop() {
+  func stop(keepDisplay: Bool = false) {
     mailbox.stop()
     session.wire.stop()
     if display != 0 { control.release(CGDisplayBounds(display)) }
     stream?.stopCapture(completionHandler: nil)
-    releaseDisplay()
+    if !keepDisplay { releaseDisplay() }
   }
 }
 

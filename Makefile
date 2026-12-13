@@ -1,7 +1,8 @@
 SHELL := /bin/bash
 export MACOSX_DEPLOYMENT_TARGET = 14.0
 APP := build/bundle
-CORE := Sources/Pairing.swift Sources/Role.swift Sources/Discovery.swift Sources/Transport.swift Sources/Frames.swift Sources/ScreenTiles.swift Sources/Input.swift
+SPARKLE := -F build/sparkle -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks
+CORE := Sources/Pairing.swift Sources/Role.swift Sources/Discovery.swift Sources/Transport.swift Sources/Frames.swift Sources/ScreenTiles.swift Sources/Input.swift Sources/Maintenance.swift
 .PHONY: all test clean
 all: build/app.stamp
 
@@ -9,18 +10,24 @@ build/Tiles.o: Sources/Tiles.c Sources/Tiles.h Makefile
 	@mkdir -p build
 	clang -target arm64-apple-macos14.0 -Wall -Wextra -O3 -c $< -o $@
 
-build/app.stamp: build/Tiles.o Sources/* Info.plist Makefile Icon.swift
+build/sparkle/.verified: Scripts/sparkle.sh
+	bash Scripts/sparkle.sh
+
+build/app.stamp: build/Tiles.o build/sparkle/.verified Sources/* Info.plist Makefile Icon.swift Scripts/sign.sh
 	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	clang -target arm64-apple-macos14.0 -O2 -fobjc-arc -c Sources/Virtual.m -o build/Virtual.o
-	swiftc -target arm64-apple-macos14.0 -swift-version 5 -whole-module-optimization -O -import-objc-header Sources/Virtual.h Sources/*.swift build/Virtual.o build/Tiles.o -o "$(APP)/Contents/MacOS/DirectScreenSharing"
+	swiftc -target arm64-apple-macos14.0 -swift-version 5 -whole-module-optimization -O -import-objc-header Sources/Virtual.h Sources/*.swift build/Virtual.o build/Tiles.o $(SPARKLE) -o "$(APP)/Contents/MacOS/DirectScreenSharing"
 	cp Info.plist "$(APP)/Contents/"
 	swift Icon.swift
 	iconutil -c icns build/App.iconset -o "$(APP)/Contents/Resources/App.icns"
-	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	ditto "$(APP)" "$$tmp/Direct Screen Sharing.app" && \
-	codesign --force --sign - "$$tmp/Direct Screen Sharing.app" && \
-	ditto "$$tmp/Direct Screen Sharing.app" "build/Direct Screen Sharing.app"
-	codesign --verify "build/Direct Screen Sharing.app"
+	cp build/sparkle/LICENSE "$(APP)/Contents/Resources/Sparkle-LICENSE"
+	@set -e; tmp=$$(mktemp -d); trap 'rm -r "$$tmp"' EXIT; \
+	app="$$tmp/Direct Screen Sharing.app"; \
+	ditto --noextattr --norsrc "$(APP)" "$$app"; \
+	ditto --noextattr --norsrc build/sparkle/Sparkle.framework "$$app/Contents/Frameworks/Sparkle.framework"; \
+	bash Scripts/sign.sh "$$app" -; \
+	if test -e "build/Direct Screen Sharing.app"; then mv "build/Direct Screen Sharing.app" "$$tmp/old.app"; fi; \
+	mv "$$app" build/
 	@touch $@
 
 test: build/Tests
@@ -39,3 +46,18 @@ benchmark: build/Drag
 
 build/Drag: build/Tiles.o $(CORE) Benchmarks/Drag.swift
 	swiftc -target arm64-apple-macos14.0 -swift-version 5 -whole-module-optimization -O -import-objc-header Sources/Tiles.h $(CORE) build/Tiles.o Benchmarks/Drag.swift -o $@
+
+build/Verify: Release/Verify.swift
+	@mkdir -p build
+	swiftc -target arm64-apple-macos14.0 $< -o $@
+
+build/Probe: Integration/UpdateProbe.swift Sources/Maintenance.swift Sources/Updates.swift build/sparkle/.verified
+	swiftc -target arm64-apple-macos14.0 -swift-version 5 $(filter %.swift,$^) $(SPARKLE) -o $@
+
+.PHONY: test-update
+test-update: build/Probe build/Verify
+	python3 Integration/update.py
+
+.PHONY: release
+release:
+	python3 Scripts/release.py stage

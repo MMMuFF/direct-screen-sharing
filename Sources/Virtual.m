@@ -24,8 +24,15 @@
 @property(readonly) CGDirectDisplayID displayID;
 @end
 static CGVirtualDisplay *display;
+static unsigned int requestedRate;
 void releaseDisplay(void) { display = nil; }
 CGDirectDisplayID makeDisplay(unsigned int refreshRate) {
+  // Keep the desktop (and its windows) on a short authenticated reconnect.
+  if (display && requestedRate == refreshRate &&
+      CGDisplayIsActive(display.displayID))
+    return display.displayID;
+  display = nil;
+  requestedRate = refreshRate;
   if (!NSClassFromString(@"CGVirtualDisplayMode") ||
       !NSClassFromString(@"CGVirtualDisplaySettings"))
     return 0;

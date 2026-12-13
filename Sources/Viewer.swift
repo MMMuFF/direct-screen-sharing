@@ -9,6 +9,7 @@ final class Surface: NSView {
   var session: Session!
   var canControl = false
   var buttons = Set<Int>()
+  var resuming = false
   var imageRect = CGRect.zero
   var lastSize = CGSize.zero
   override var acceptsFirstResponder: Bool { true }
@@ -70,13 +71,25 @@ final class Surface: NSView {
             Controller.shared.waiting = false
             Controller.shared.recovery.connected()
             Controller.shared.window.orderOut(nil)
+            let state = Controller.shared.relaunch
+            Controller.shared.relaunch = nil
             if !Controller.shared.hiddenViewer {
-              self.window?.makeKeyAndOrderFront(nil)
+              if !self.resuming {
+                if state?.background == true {
+                  self.window?.orderFront(nil)
+                } else {
+                  self.window?.makeKeyAndOrderFront(nil)
+                }
+              }
               self.window?.makeFirstResponder(self)
               self.needsLayout = true
               self.layoutSubtreeIfNeeded()
-              NSApp.activate(ignoringOtherApps: true)
-              if !CommandLine.arguments.contains("--window") { self.window?.toggleFullScreen(nil) }
+              if !self.resuming {
+                if state?.background != true { NSApp.activate(ignoringOtherApps: true) }
+                if state?.fullscreen ?? !CommandLine.arguments.contains("--window") {
+                  self.window?.toggleFullScreen(nil)
+                }
+              }
             }
           }
         }
@@ -155,15 +168,20 @@ final class Viewer: NSObject, NSWindowDelegate {
     NSScreen.screens.first(where: { $0.localizedName.contains("Studio Display") }) ?? NSScreen.main
   }
   var monitor: Any?
+  private var reportedAway: Bool?
+  private var lastReport: TimeInterval = 0
   let win: NSWindow
   let surface = Surface(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
-  init(_ session: Session, control: Bool) throws {
-    win = NSWindow(
-      contentRect: surface.bounds, styleMask: [.titled, .closable, .resizable, .miniaturizable],
-      backing: .buffered, defer: false,
-      screen: Self.targetScreen)
+  init(_ session: Session, control: Bool, reusing window: NSWindow? = nil) throws {
+    win =
+      window
+      ?? NSWindow(
+        contentRect: surface.bounds, styleMask: [.titled, .closable, .resizable, .miniaturizable],
+        backing: .buffered, defer: false,
+        screen: Self.targetScreen)
     super.init()
     try surface.setup()
+    surface.resuming = window != nil
     surface.session = session
     surface.canControl = control
     win.title = control ? "Direct Screen Sharing" : "Direct Screen Sharing — View Only"
@@ -173,7 +191,7 @@ final class Viewer: NSObject, NSWindowDelegate {
     win.isReleasedWhenClosed = false
     win.delegate = self
     win.acceptsMouseMovedEvents = true
-    win.center()
+    if window == nil { win.center() }
     monitor = NSEvent.addLocalMonitorForEvents(matching: .any) { [weak self] e in
       guard let self else { return e }
       return self.surface.input(e)
@@ -186,12 +204,24 @@ final class Viewer: NSObject, NSWindowDelegate {
   }
   func windowDidMiniaturize(_ note: Notification) { surface.presenter?.resize(nil) }
   func windowDidDeminiaturize(_ note: Notification) { surface.updateViewport() }
-  func stop() {
+  func reportActivity(away: Bool) {
+    guard let session = surface.session, session.tileRate != nil else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard reportedAway != away || now - lastReport >= 5 else { return }
+    lastReport = now
+    reportedAway = away
+    surface.events.async {
+      do { try session.send(away ? ViewerActivity.away : ViewerActivity.busy) } catch {
+        report(session, error.localizedDescription)
+      }
+    }
+  }
+  func stop(keepingWindow: Bool = false) {
     if let monitor { NSEvent.removeMonitor(monitor) }
     win.delegate = nil
     surface.presenter?.stop()
     win.contentView = nil
-    win.close()
+    if !keepingWindow { win.close() }
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     Controller.shared.hiddenViewer = true

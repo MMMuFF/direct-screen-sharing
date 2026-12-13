@@ -4,12 +4,19 @@
 <key>CFBundleDisplayName</key><string>Direct Screen Sharing</string>
 <key>CFBundleExecutable</key><string>DirectScreenSharing</string>
 <key>CFBundleIdentifier</key><string>org.directscreensharing.mac</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>App</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>SUEnableAutomaticChecks</key><true/>
+<key>SUAutomaticallyUpdate</key><true/>
+<key>SUScheduledCheckInterval</key><integer>3600</integer>
+<key>SUSendsSystemProfile</key><false/>
+<key>SUVerifyUpdateBeforeExtraction</key><true/>
+<key>SURequireSignedFeed</key><true/>
+<key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
 <key>NSLocalNetworkUsageDescription</key><string>Connect to the other Mac through the Thunderbolt cable.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Share the virtual display with the Mac you invite.</string>
 </dict></plist>

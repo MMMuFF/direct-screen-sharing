@@ -3,3 +3,8 @@
 *.xcuserstate
 *.log
 .env*
+*.p8
+*.p12
+*.key
+*.pem
+.infisical.json
