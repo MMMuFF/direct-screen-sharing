@@ -21,7 +21,9 @@ For a Mac without a monitor, use a temporary display or Apple Screen Sharing in 
 
 ## After pairing
 
-The app opens at login. When both apps are running and the cable is connected, the desktop opens automatically. Swipe between Spaces or press **Control-Command-F** to toggle full screen.
+The app opens at login. When both apps are running and the cable is connected, the desktop opens automatically. Swipe between Spaces or press **Control-Command-F** to toggle full screen. The app remembers your choice.
+
+If the cable disconnects, the app covers the remote screen and keeps its Space for up to two minutes while it reconnects.
 
 - **Command-W** hides the window. Sharing stays active. Reopen it from the Dock or menu bar.
 - **Command-Q** stops the app until you open it again or log in again. The pairing stays saved.

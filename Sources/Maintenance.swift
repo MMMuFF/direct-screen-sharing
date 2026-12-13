@@ -1,5 +1,42 @@
 import Foundation
 
+// Keep the last completed window choice across reconnects. A window can be
+// temporarily small while AppKit moves it into a new full-screen Space.
+struct ViewerMode {
+  private static let key = "viewerFullscreen"
+  private(set) var fullscreen: Bool
+  private var attempts = 0
+  private var nextAttempt: TimeInterval?
+
+  init(restoring value: Bool? = nil, defaults: UserDefaults = .standard) {
+    fullscreen = value ?? (defaults.object(forKey: Self.key) as? Bool) ?? true
+  }
+
+  mutating func completed(fullscreen: Bool, defaults: UserDefaults = .standard) {
+    self.fullscreen = fullscreen
+    nextAttempt = nil
+    defaults.set(fullscreen, forKey: Self.key)
+  }
+
+  mutating func restore() {
+    attempts = 0
+    nextAttempt = fullscreen ? 0 : nil
+  }
+
+  // AppKit can decline a transition while a display is changing. Bound the
+  // retries and cancel them when the user chooses windowed mode.
+  mutating func shouldEnter(at now: TimeInterval, available: Bool, alreadyFull: Bool) -> Bool {
+    guard available, let due = nextAttempt, now >= due else { return false }
+    guard !alreadyFull, attempts < 3 else {
+      nextAttempt = nil
+      return false
+    }
+    attempts += 1
+    nextAttempt = now + 1.5
+    return true
+  }
+}
+
 // An idle timeout alone cannot distinguish watching a movie from being away.
 // A foreground viewer vetoes installation on both Macs, even in view-only mode.
 struct QuietPeriod {

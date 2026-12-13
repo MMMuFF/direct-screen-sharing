@@ -71,9 +71,6 @@ final class Surface: NSView {
             Controller.shared.window.orderOut(nil)
             let state = Controller.shared.relaunch
             Controller.shared.relaunch = nil
-            if let state, Controller.shared.hiddenViewer {
-              Controller.shared.restoreFullscreen = state.fullscreen
-            }
             if !Controller.shared.hiddenViewer {
               if !self.resuming {
                 if state?.background == true {
@@ -85,12 +82,11 @@ final class Surface: NSView {
               self.window?.makeFirstResponder(self)
               self.needsLayout = true
               self.layoutSubtreeIfNeeded()
-              if !self.resuming {
-                if state?.background != true { NSApp.activate(ignoringOtherApps: true) }
-                if state?.fullscreen ?? !CommandLine.arguments.contains("--window") {
-                  self.window?.toggleFullScreen(nil)
-                }
+              if !self.resuming && state?.background != true {
+                NSApp.activate(ignoringOtherApps: true)
               }
+              Controller.shared.viewerMode.restore()
+              Controller.shared.restoreViewerMode()
             }
           }
         }
@@ -164,6 +160,7 @@ final class Viewer: NSObject, NSWindowDelegate {
     NSScreen.screens.first(where: { $0.localizedName.contains("Studio Display") }) ?? NSScreen.main
   }
   var monitor: Any?
+  private(set) var changingMode = false
   private var reportedAway: Bool?
   private var lastReport: TimeInterval = 0
   let win: NSWindow
@@ -198,6 +195,18 @@ final class Viewer: NSObject, NSWindowDelegate {
     surface.buttons.removeAll()
     surface.send(Input(kind: .release))
   }
+  func windowWillEnterFullScreen(_ note: Notification) { changingMode = true }
+  func windowWillExitFullScreen(_ note: Notification) { changingMode = true }
+  func windowDidFailToEnterFullScreen(_ window: NSWindow) { changingMode = false }
+  func windowDidFailToExitFullScreen(_ window: NSWindow) { changingMode = false }
+  func windowDidEnterFullScreen(_ note: Notification) { finishedMode(true) }
+  func windowDidExitFullScreen(_ note: Notification) { finishedMode(false) }
+  private func finishedMode(_ fullscreen: Bool) {
+    changingMode = false
+    let app = Controller.shared
+    guard app.viewer === self, !app.hiddenViewer, win.isVisible else { return }
+    app.viewerMode.completed(fullscreen: fullscreen)
+  }
   func windowDidMiniaturize(_ note: Notification) { surface.presenter?.resize(nil) }
   func windowDidDeminiaturize(_ note: Notification) { surface.updateViewport() }
   func reportActivity(away: Bool) {
@@ -221,7 +230,6 @@ final class Viewer: NSObject, NSWindowDelegate {
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     Controller.shared.hiddenViewer = true
-    Controller.shared.restoreFullscreen = sender.styleMask.contains(.fullScreen)
     surface.presenter?.resize(nil)
     sender.orderOut(nil)
     return false

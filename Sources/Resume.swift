@@ -1,8 +1,26 @@
 import AppKit
 
 extension Controller {
+  // Keep both ends in place while Thunderbolt renegotiates its link and
+  // self-assigned address. A real cable interruption can exceed a minute.
+  static let reconnectGrace: TimeInterval = 120
+
   @objc func screenAsleep() { sleeping = true }
   @objc func screenAwake() { sleeping = false }
+
+  func restoreViewerMode() {
+    guard let viewer, !waiting, !sleeping, !hiddenViewer else { return }
+    let window = viewer.win
+    let available =
+      window.isVisible && !window.isMiniaturized && window.screen != nil
+      && !viewer.changingMode
+    if viewerMode.shouldEnter(
+      at: ProcessInfo.processInfo.systemUptime, available: available,
+      alreadyFull: window.styleMask.contains(.fullScreen))
+    {
+      window.toggleFullScreen(nil)
+    }
+  }
 
   var viewerAway: Bool {
     guard let viewer, !waiting, viewer.surface.buttons.isEmpty else { return false }
@@ -35,7 +53,7 @@ extension Controller {
     let win = viewer?.win ?? reconnectWindow
     RelaunchState(
       time: Date(), hidden: hiddenViewer || win?.isMiniaturized == true,
-      fullscreen: hiddenViewer ? restoreFullscreen : (win?.styleMask.contains(.fullScreen) ?? true),
+      fullscreen: viewerMode.fullscreen,
       background: !NSApp.isActive
     ).save()
   }
@@ -60,7 +78,7 @@ extension Controller {
     win.contentView = cover
     win.delegate = self
     reconnectWindow = win
-    reconnectDeadline = ProcessInfo.processInfo.systemUptime + 30
+    reconnectDeadline = ProcessInfo.processInfo.systemUptime + Self.reconnectGrace
   }
 
   func expireReconnectState() {

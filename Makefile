@@ -26,8 +26,14 @@ build/app.stamp: build/Tiles.o build/sparkle/.verified Sources/* Info.plist Make
 	ditto --noextattr --norsrc "$(APP)" "$$app"; \
 	ditto --noextattr --norsrc build/sparkle/Sparkle.framework "$$app/Contents/Frameworks/Sparkle.framework"; \
 	bash Scripts/sign.sh "$$app" -; \
-	if test -e "build/Direct Screen Sharing.app"; then mv "build/Direct Screen Sharing.app" "$$tmp/old.app"; fi; \
-	mv "$$app" build/
+	stage=$$(mktemp -d build/.stage.XXXXXXXX); \
+	trap 'rm -r "$$tmp" "$$stage"' EXIT; \
+	ditto --noextattr --norsrc "$$app" "$$stage/Direct Screen Sharing.app"; \
+	if test -e "build/Direct Screen Sharing.app"; then mv "build/Direct Screen Sharing.app" "$$stage/old.app"; fi; \
+	if ! mv "$$stage/Direct Screen Sharing.app" build/; then \
+		if test -e "$$stage/old.app"; then mv "$$stage/old.app" "build/Direct Screen Sharing.app"; fi; \
+		exit 1; \
+	fi
 	@touch $@
 
 test: build/Tests

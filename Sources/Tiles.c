@@ -55,15 +55,15 @@ static void copyRect(uint8_t *dst, size_t ds, const uint8_t *src, size_t ss,
 // lines in the new frame. A large moving window intersects both sets of lines,
 // even when it travels hundreds of pixels diagonally between two captures.
 // The hash is only a search accelerator. All copied rectangles are verified.
-enum { Entries = 32768 };
-static inline unsigned fingerprint(const uint8_t *p) {
-  uint64_t first, last;
-  memcpy(&first, p, 8);
-  memcpy(&last, p + 8, 8);
-  if (first == last)
-    return 0;
-  return ((first ^ last) * UINT64_C(0x9e3779b97f4a7c15)) >> 49;
-}
+enum {
+  Entries = 32768,
+  SampleLimit = 96,
+  CandidateLimit = 64,
+  // The widest comparison starts at x + 207 and spans 24 pixels.
+  LandmarkWidth = 232,
+  LandmarkHeight = 209,
+  SearchPasses = 8
+};
 
 // Flat two-color patterns can match at dozens of offsets. Avoid accepting
 // one as the motion of the entire desktop before inspecting textured areas.
@@ -83,8 +83,70 @@ static bool textured(const uint8_t *p) {
   return false;
 }
 
+// A four-pixel hash loses smooth fills and repeated gradients. Distant
+// samples in both directions make offsets distinctive on those surfaces.
+static inline unsigned landmark(const uint8_t *p, size_t pitch) {
+  uint32_t a, b, c, d;
+  memcpy(&a, p, 4);
+  memcpy(&b, p + 207 * 4 + pitch * 8, 4);
+  memcpy(&c, p + 59 * 4 + pitch * 208, 4);
+  memcpy(&d, p + 143 * 4 + pitch * 119, 4);
+  uint8x16_t q = vreinterpretq_u8_u32((uint32x4_t){a, b, c, d});
+  uint8x16_t first = vreinterpretq_u8_u32(vdupq_n_u32(a));
+  if (vmaxvq_u8(vabdq_u8(q, first)) < 12)
+    return 0;
+  uint32_t h =
+      a * 0x9e3779b1u ^ b * 0x85ebca77u ^ c * 0xc2b2ae3du ^ d * 0x27d4eb2fu;
+  return (h ^ (h >> 16)) & (Entries - 1);
+}
+
+// Score candidate offsets on changed regions spread across the screen.
+// A repeating gradient can have the same 32-by-4 pattern at many offsets.
+typedef struct {
+  struct {
+    int x, y;
+  } samples[SampleLimit];
+  Motion tried[CandidateLimit], best;
+  int count, checked, score;
+} Votes;
+
+// Stop when a candidate covers almost all sampled changes or the search
+// budget is exhausted. The encoder still verifies every reused pixel.
+static bool consider(Votes *v, DSSImage now, DSSImage old, Motion m) {
+  if ((!m.dx && !m.dy) || !v->count)
+    return false;
+  for (int i = 0; i < v->checked; i++)
+    if (v->tried[i].dx == m.dx && v->tried[i].dy == m.dy)
+      return false;
+  if (v->checked >= CandidateLimit)
+    return true;
+  v->tried[v->checked++] = m;
+  int score = 0;
+  for (int i = 0; i < v->count; i++) {
+    int x = v->samples[i].x, y = v->samples[i].y;
+    if (inside(x + m.dx, y + m.dy, 32, 4) &&
+        equalRect(at(now, x, y), now.pitch, at(old, x + m.dx, y + m.dy),
+                  old.pitch, 32, 4))
+      score++;
+  }
+  if (score > v->score) {
+    v->score = score;
+    v->best = m;
+  }
+  return score * 10 >= v->count * 9;
+}
+
+// Ignore slight color variations on flat surfaces when scoring movement.
+static inline bool contrast(const uint8_t *p) {
+  uint8x16x4_t pixels = vld4q_u8(p);
+  for (int c = 0; c < 3; c++) {
+    if (vmaxvq_u8(pixels.val[c]) - vminvq_u8(pixels.val[c]) >= 12)
+      return true;
+  }
+  return false;
+}
 static Motion translation(DSSImage now, DSSImage old, const uint64_t *dirty,
-                          int *table) {
+                          int *table, Motion hint) {
   Motion none = {0};
   if (!old.pixels)
     return none;
@@ -94,99 +156,111 @@ static Motion translation(DSSImage now, DSSImage old, const uint64_t *dirty,
   if (area < 8)
     return none;
 
-  // Most scrolling is vertical. Test that case before building the index.
-  // Four lines of text can have the same pixels at multiple offsets, so
-  // require a second independent match before selecting an offset.
-  Motion best = none;
-  int probes = 0;
-  for (int i = 0; i < Rows * Columns; ++i) {
+  // A coprime stride walks the entire grid before repeating. Each 32x4
+  // sample fits inside its tile, including the last row and column.
+  Votes votes = {0};
+  for (int i = 0; i < Rows * Columns && votes.count < SampleLimit; ++i) {
     int id = (i * 487 + 939) % (Rows * Columns);
     int col = id % Columns, row = id / Columns;
     if (!(dirty[row] & (1ULL << col)))
       continue;
-    int x = col * W + W / 2, y = row * H + H / 2;
-    const uint8_t *p = at(now, x, y);
-    if (!fingerprint(p) || !memcmp(p, at(old, x, y), 32))
+    int x = col * W + 17 + (row * 37 + col * 11) % 64,
+        y = row * H + 12 + (row * 29 + col * 17) % 38;
+    if (!memcmp(at(now, x, y), at(old, x, y), 128) || !contrast(at(now, x, y)))
       continue;
-    if (++probes > 8)
-      break;
-    if ((best.dx || best.dy) && textured(p) &&
-        inside(x + best.dx, y + best.dy, 32, 4) &&
-        equalRect(p, now.pitch, at(old, x + best.dx, y + best.dy), old.pitch,
-                  32, 4))
-      return best;
+    votes.samples[votes.count].x = x;
+    votes.samples[votes.count++].y = y;
+  }
+  if (!votes.count)
+    return none;
+  if (consider(&votes, now, old, hint))
+    return votes.best;
+  // Check vertical scrolling and short drags first.
+  int probes = 0;
+  for (int i = 0; i < votes.count && probes < 8; i++) {
+    int x = votes.samples[i].x, y = votes.samples[i].y;
+    const uint8_t *p = at(now, x, y);
+    if (!textured(p) || !memcmp(p, at(old, x, y), 32))
+      continue;
+    probes++;
     for (int d = 1; d <= 320; ++d) {
       if (y >= d &&
           equalRect(p, now.pitch, at(old, x, y - d), old.pitch, 32, 4)) {
-        best = (Motion){0, -d};
+        if (consider(&votes, now, old, (Motion){0, -d}))
+          return votes.best;
         goto next;
       }
       if (y + d <= Height - 4 &&
           equalRect(p, now.pitch, at(old, x, y + d), old.pitch, 32, 4)) {
-        best = (Motion){0, d};
+        if (consider(&votes, now, old, (Motion){0, d}))
+          return votes.best;
         goto next;
       }
     }
     // Common drag distances. This also catches text with repetitive
     // four-pixel fingerprints that would evict one another in the index.
-    if (!textured(p))
-      continue;
     for (int step = 0; step <= 96; ++step) {
       int yy = y + ((step & 1) ? -(step + 1) / 2 : step / 2);
       if (yy < 0 || yy > Height - 4)
         continue;
-      for (int xx = x - 64; xx <= x + 64 && xx <= Width - 32; ++xx) {
+      for (int xx = x < 64 ? 0 : x - 64; xx <= x + 64 && xx <= Width - 32;
+           ++xx) {
         const uint8_t *q = at(old, xx, yy);
         if (!memcmp(p, q, 16) && equalRect(p, now.pitch, q, old.pitch, 32, 4)) {
-          best = (Motion){xx - x, yy - y};
+          if (consider(&votes, now, old, (Motion){xx - x, yy - y}))
+            return votes.best;
           goto next;
         }
       }
     }
   next:;
   }
-  if (!probes || area < 24)
-    return best;
+  if (area < 24)
+    return votes.best;
   memset(table, 0, Entries * sizeof(*table));
-  for (int y = 81; y < Height; y += 157) {
+  for (int y = 81; y <= Height - LandmarkHeight; y += 157) {
     if (!dirty[y / H])
       continue;
     const uint8_t *p = at(old, 0, y);
-    for (int x = 0; x <= Width - 8; ++x) {
-      unsigned key = fingerprint(p + x * 4);
+    for (int x = 0; x <= Width - LandmarkWidth; ++x) {
+      unsigned key = landmark(p + x * 4, old.pitch);
       if (key)
         table[key] = y * Width + x;
     }
   }
-  Motion candidates[12];
-  int count = 0;
-  for (int y = 0; y < Height; y++) {
-    if (!dirty[y / H])
-      continue;
-    for (int x = 125; x <= Width - 8; x += 231) {
-      if (!(dirty[y / H] & (1ULL << (x / W))))
+  // Search every eighth line first. Each pass spans the whole desktop,
+  // so a repeated pattern near the top cannot consume the entire search.
+  for (int pass = 0; pass < SearchPasses; pass++) {
+    for (int y = pass; y <= Height - LandmarkHeight; y += SearchPasses) {
+      if (!dirty[y / H])
         continue;
-      const uint8_t *p = at(now, x, y);
-      const int index = table[fingerprint(p)];
-      if (!index)
-        continue;
-      int xx = index % Width, yy = index / Width;
-      if ((x == xx && y == yy) || !inside(xx, yy, 32, 4) ||
-          !inside(x, y, 32, 4) ||
-          !equalRect(p, now.pitch, at(old, xx, yy), old.pitch, 32, 4) ||
-          !memcmp(p, at(old, x, y), 32))
-        continue;
-      Motion found = {xx - x, yy - y};
-      for (int i = 0; i < count; i++) {
-        if (candidates[i].dx == found.dx && candidates[i].dy == found.dy)
-          return found;
+      for (int x = 93; x <= Width - LandmarkWidth; x += 153) {
+        if (!(dirty[y / H] & (1ULL << (x / W))))
+          continue;
+        const uint8_t *p = at(now, x, y);
+        if (!memcmp(p, at(old, x, y), 32) || !contrast(p))
+          continue;
+        const int index = table[landmark(p, now.pitch)];
+        if (!index)
+          continue;
+        int xx = index % Width, yy = index / Width;
+        if ((x == xx && y == yy) ||
+            !equalRect(p, now.pitch, at(old, xx, yy), old.pitch, 32, 4) ||
+            memcmp(p + 207 * 4 + now.pitch * 8, at(old, xx + 207, yy + 8),
+                   96) ||
+            memcmp(p + 59 * 4 + now.pitch * 208, at(old, xx + 59, yy + 208),
+                   64) ||
+            memcmp(p + 143 * 4 + now.pitch * 119, at(old, xx + 143, yy + 119),
+                   64))
+          continue;
+        if (consider(&votes, now, old, (Motion){xx - x, yy - y}))
+          return votes.best;
       }
-      if (count == 12)
-        count = 0;
-      candidates[count++] = found;
     }
+    if (votes.score * 20 > votes.count * 13)
+      break;
   }
-  return best;
+  return votes.best;
 }
 
 // Lossless 16-pixel groups for opaque, high-detail imagery. Each of G, B-G,
@@ -428,7 +502,7 @@ size_t DSSEncode(DSSTiles *t, DSSImage image, DSSImage previous,
   t->image = image;
   t->previous = previous;
   t->dirty = dirty;
-  t->shift = translation(image, previous, dirty, t->table);
+  t->shift = translation(image, previous, dirty, t->table, t->shift);
   memcpy(t->packet, &t->shift, sizeof(Motion));
   dispatch_apply_f(Rows, DISPATCH_APPLY_AUTO, t, encodeRow);
   t->image = t->previous = (DSSImage){0};

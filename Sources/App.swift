@@ -93,7 +93,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var displayDeadline: TimeInterval?
   var sessionActivity: NSObjectProtocol?
   var hiddenViewer = false
-  var restoreFullscreen = false
+  var viewerMode = ViewerMode()
   var control = NSButton(checkboxWithTitle: "Allow keyboard and mouse", target: nil, action: nil)
   var alertText: String?
   var configuring = false
@@ -153,7 +153,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     ])
     installMenu()
     restorePairing()
-    if pairing != nil { hiddenViewer = relaunch?.hidden ?? false }
+    if pairing != nil {
+      hiddenViewer = relaunch?.hidden ?? false
+      viewerMode = ViewerMode(restoring: relaunch?.fullscreen)
+    }
+    if CommandLine.arguments.contains("--window") { viewerMode = ViewerMode(restoring: false) }
     if !blocked {
       registerLogin()
       if role == nil { choose() } else { home() }
@@ -410,19 +414,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationDidBecomeActive(_ note: Notification) { refreshAccess() }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
-    let fullscreen = hiddenViewer && (relaunch?.fullscreen ?? restoreFullscreen)
     relaunch = nil
     hiddenViewer = false
-    restoreFullscreen = false
     if let viewer, !waiting {
       if viewer.win.isMiniaturized { viewer.win.deminiaturize(nil) }
       viewer.win.makeKeyAndOrderFront(nil)
       viewer.win.makeFirstResponder(viewer.surface)
       viewer.surface.needsLayout = true
       viewer.surface.layoutSubtreeIfNeeded()
-      if fullscreen && !viewer.win.styleMask.contains(.fullScreen) {
-        viewer.win.toggleFullScreen(nil)
-      }
+      viewerMode.restore()
+      restoreViewerMode()
     } else if let reconnectWindow {
       reconnectWindow.makeKeyAndOrderFront(nil)
     } else {
@@ -455,6 +456,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
     }
     if !idle {
+      restoreViewerMode()
       viewer?.reportActivity(away: viewerAway)
       // TCP keepalives detect a lost cable even when the desktop is still.
       // Discovery packets can be delayed while either app is in the background.
@@ -631,7 +633,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let reconnecting = pairing != nil && !recovery.paused
     if let host {
       host.stop(keepDisplay: reconnecting)
-      if reconnecting { displayDeadline = ProcessInfo.processInfo.systemUptime + 30 }
+      if reconnecting { displayDeadline = ProcessInfo.processInfo.systemUptime + Self.reconnectGrace }
     }
     host = nil
     if let viewer, reconnecting, viewer.win.isVisible, !hiddenViewer {
@@ -660,7 +662,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     if sender === reconnectWindow {
       hiddenViewer = true
-      restoreFullscreen = sender.styleMask.contains(.fullScreen)
     }
     if waiting && pairing == nil { cancel() }
     sender.orderOut(nil)

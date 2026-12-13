@@ -181,4 +181,55 @@ func tileTests() throws {
   print(
     "PASS 42 byte-exact 5K frames, padded stride, large window moves, scrolling, slot recovery and malformed tiles"
   )
+
+  // Repeated diagonal gradients can match at many nearby offsets. Move a
+  // patterned window across a plain desktop and check both cost and pixels.
+  let windowWidth = 2880
+  let windowHeight = 1760
+  var colors = [UInt32](repeating: 0xfffa_fafa, count: windowWidth * windowHeight)
+  for y in 0..<windowHeight {
+    for x in 0..<windowWidth {
+      let u = x % 352
+      let v = y % 432
+      let dither = UInt32(((x & 31) * 17 + (y & 31) * 23) % 4)
+      if u < 312 && v < 352 {
+        let hue = UInt32((x / 352 + 7 * (y / 432)) * 9)
+        let shade = UInt32((u + 352 - v) / 4) + dither
+        colors[y * windowWidth + x] = 0xff00_0040 | (hue << 16) | (shade << 8) | dither
+      } else {
+        colors[y * windowWidth + x] += dither * 0x010101
+      }
+    }
+  }
+  let offsets = [
+    (0, 0), (74, 0), (148, 0), (222, 0), (396, 128), (322, 128),
+    (248, 128), (332, 214), (680, 302), (1250, 724), (2240, 1120), (2166, 1120),
+  ]
+  var reused = 0
+  for (i, point) in offsets.enumerated() {
+    memset(current, 0, pitch * height)
+    colors.withUnsafeBytes { source in
+      for row in 0..<windowHeight {
+        memcpy(
+          current + (point.1 + row) * pitch + point.0 * 4,
+          source.baseAddress! + row * windowWidth * 4, windowWidth * 4)
+      }
+    }
+    let packet = Data(
+      try encoder.encode(
+        DSSImage(pixels: current, pitch: pitch),
+        previous: i == 0 ? nil : DSSImage(pixels: reference, pitch: pitch), damage: .full))
+    if i > 0 && packet.count < 250_000 { reused += 1 }
+    let slot = (i + 2) % slots.count
+    try decoder.decode(packet, into: slot)
+    for row in 0..<height {
+      precondition(
+        memcmp(current + row * pitch, slots[slot].baseAddress! + row * strideBytes, strideBytes)
+          == 0)
+    }
+    swap(&current, &reference)
+  }
+  print("Gradient moves below 250 KB", reused, "of", offsets.count - 1)
+  precondition(reused >= 9)
+  print("PASS repeated gradients across the 5K desktop, including all four edges")
 }

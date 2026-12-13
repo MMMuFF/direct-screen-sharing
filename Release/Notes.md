@@ -1,7 +1,9 @@
-Direct Screen Sharing sends the parts of the 5K desktop that changed. When you drag a window, it can reuse the pixels already on the other Mac. The viewer keeps up with recent frames and uses a separate path for keyboard, pointer and scrolling events.
+Direct Screen Sharing now recognizes more window moves across the 5K desktop, especially with repeating colors, gradients and text. It reuses matching pixels on the other Mac and verifies every copy.
 
-This is the first Developer ID signed and Apple notarized release with automatic updates. Both Macs check for new versions, verify the download, and wait for a quiet moment before restarting. The saved pairing, Mac roles, pause setting and login preference stay in place.
+The viewer remembers full screen or windowed mode. If the cable drops, the app covers the desktop and holds the Space for up to two minutes while the connection recovers.
 
-**Install once on both Macs.** Download **Direct-Screen-Sharing.zip** below, unzip it, move **Direct Screen Sharing** to Applications and open it. If you used a preview, quit the preview before replacing it. macOS may ask once to allow the saved pairing in Keychain or to approve Screen Recording and Accessibility again. If an old permission is still shown as enabled, see the README for the one-time fix.
+**Already on 0.3.0?** Both Macs update automatically when the viewer is out of sight. You can also choose **Check for Updates…** from the menu bar.
+
+**First install or earlier preview?** Quit the preview, download **Direct-Screen-Sharing.zip** below and move the unzipped app to Applications on both Macs. Open it and follow the setup steps. macOS may ask once to allow the saved pairing in Keychain or to approve Screen Recording and Accessibility again.
 
 Requires Apple silicon, macOS 14 or later and a direct Thunderbolt connection. The target frame rate follows the display up to 120 Hz. Actual performance varies with the display, both Macs and the screen content.
