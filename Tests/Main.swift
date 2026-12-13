@@ -62,6 +62,26 @@ func inputs() throws {
   precondition(!Input(kind: .down, x: 2).valid && !Input(kind: .scroll, dy: .infinity).valid)
   precondition(Input(kind: .down, button: 1).event(in: bounds)?.type == .rightMouseDown)
   precondition(Input(kind: .drag, button: 0).event(in: bounds)?.type == .leftMouseDragged)
+  // AppKit to wire to AppKit. No event is posted to the desktop.
+  for (x, y, phase, momentum): (Int32, Int32, Int64, Int64) in [
+    (1, 0, 1, 0), (-13, 0, 2, 0), (3, -20, 2, 0), (0, 0, 4, 0),
+    (0, -40, 0, 1), (0, -12, 0, 2), (0, 0, 0, 3), (0, 0, 8, 0),
+  ] {
+    let wheel = CGEvent(
+      scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: y, wheel2: x, wheel3: 0)!
+    wheel.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+    wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+    wheel.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum)
+    let source = NSEvent(cgEvent: wheel)!
+    var input = Input(kind: .move)
+    input.readScroll(source)
+    let received = try JSONDecoder().decode(Input.self, from: JSONEncoder().encode(input))
+    let result = NSEvent(cgEvent: received.event(in: bounds)!)!
+    precondition(received.phase == phase && received.momentum == momentum)
+    precondition(result.hasPreciseScrollingDeltas && result.scrollingDeltaX == CGFloat(x))
+    precondition(result.scrollingDeltaY == CGFloat(y))
+    precondition(source.phase == result.phase && source.momentumPhase == result.momentumPhase)
+  }
 }
 func pixels() throws {
   let frame = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 64)

@@ -6,7 +6,9 @@ Use a second Mac as a full-screen desktop over Thunderbolt. Keep your display, k
 
 **Apple silicon · macOS 14 or later · Thunderbolt cable**
 
-Download **Direct-Screen-Sharing.zip** from the latest GitHub Release. Unzip it and put **Direct Screen Sharing** in Applications on both Macs. The app creates a 5120 × 2880 Retina desktop. It works best on a 16:9 display.
+**[Download Direct Screen Sharing](../../releases/latest/download/Direct-Screen-Sharing.zip)** · [Release notes](../../releases/latest)
+
+Unzip the app and move it to Applications on both Macs. It creates a 5120 × 2880 Retina desktop that fits a 16:9 display.
 
 ## Set up once
 
@@ -30,13 +32,20 @@ The app opens at login. When both apps are running and the cable is connected, t
 
 Signed releases check GitHub about once an hour. Both Macs verify the update and wait until the remote desktop is out of view before restarting. The connection resumes automatically. Use **Check for Updates…** or turn off **Automatically Update** in the menu bar.
 
-Coming from a preview? Replace the app on both Macs once. If macOS asks about **Direct Screen Sharing pairing**, choose **Always Allow** to keep using the existing pairing. You may need to approve Screen Recording and Accessibility again on the Secondary Mac.
+Coming from a preview? Quit the preview and replace it on both Macs once. If Keychain asks, check that **Direct Screen Sharing** is asking for its saved pairing and choose **Always Allow**. You may need to approve Screen Recording and Accessibility again on the Secondary Mac.
 
 ## If it doesn’t connect
 
 Check **System Settings → Network → Thunderbolt Bridge** on both Macs. Wait for an IPv4 address. Check Local Network access, firewall prompts and **Login Items**. A USB-C charging cable or a display’s USB port may look identical but won’t create a Thunderbolt Bridge.
 
-If the Secondary Mac asks for a permission again, use **Open System Settings** on that step. Both users must be signed in, with their login Keychains available.
+Both users must be signed in, with their login Keychains available. If the Secondary Mac asks for a permission again, use **Open System Settings** on that step.
+
+<details>
+<summary>Upgraded from a preview and a permission already looks enabled?</summary>
+
+macOS can still be showing the preview’s permission. Quit the app on the Secondary Mac. In **System Settings → Privacy & Security**, select **Direct Screen Sharing** in the affected list and remove it with **−**. Reopen the app and approve the new request. Your saved pairing stays in place.
+
+</details>
 
 ## Build from source
 

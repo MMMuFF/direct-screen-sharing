@@ -1,6 +1,6 @@
 # Publishing a release
 
-The app reads the signed `appcast.xml` attached to the latest stable GitHub Release. Each feed points at an immutable versioned ZIP URL. Keep both files on every stable release. Use a prerelease for experiments.
+The app reads the signed `appcast.xml` attached to the latest stable GitHub Release. Each feed points at a versioned ZIP URL. Keep both files on every stable release. Use a prerelease for experiments.
 
 ## Maintainer setup
 

@@ -21,6 +21,7 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
   private var lastScan = 0.0
   private let captureRate = FrameRate("Capture")
   private let transmitRate = FrameRate("Encode and send")
+  private let roundTrip = FrameRate("Capture to decode reply")
   let captureQueue = DispatchQueue(label: "capture", qos: .userInteractive)
   private var packed: UnsafeMutableRawPointer?
   init(session: Session, control: Bool) {
@@ -36,29 +37,41 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
       report(self.session, "macOS could not create the virtual display.")
       return
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-      guard Controller.shared.active === self.session else { return }
-      guard let m = CGDisplayCopyDisplayMode(self.display), m.pixelWidth == width,
-        m.pixelHeight == height, m.width == width / 2, m.height == height / 2
-      else {
-        report(
-          self.session,
-          "The 5K Retina mode is unavailable. Close other virtual displays and try again.")
-        return
+    Task { @MainActor in
+      do {
+        guard let screen = try await self.readyScreen() else { return }
+        try await self.start(screen)
+      } catch {
+        report(self.session, error.localizedDescription)
       }
-      Task {
-        do { try await self.start() } catch { report(self.session, error.localizedDescription) }
-      }
-      DispatchQueue.global(qos: .userInteractive).async { self.inputs() }
     }
+    DispatchQueue.global(qos: .userInteractive).async { self.inputs() }
   }
-  @MainActor func start() async throws {
-    let content = try await SCShareableContent.excludingDesktopWindows(
-      false, onScreenWindowsOnly: true)
-    guard Controller.shared.active === session else { return }
-    guard let screen = content.displays.first(where: { $0.displayID == display }) else {
-      throw Fault.invalid
+  // A retained display can be captured immediately. On first use, wait for
+  // the new Retina mode to be visible to both WindowServer and ScreenCaptureKit.
+  @MainActor private func readyScreen() async throws -> SCDisplay? {
+    let deadline = FrameRate.time + 3
+    while Controller.shared.active === session {
+      if let m = CGDisplayCopyDisplayMode(display), m.pixelWidth == width,
+        m.pixelHeight == height, m.width == width / 2, m.height == height / 2
+      {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+          false, onScreenWindowsOnly: true)
+        guard Controller.shared.active === session else { return nil }
+        if let screen = content.displays.first(where: { $0.displayID == display }) {
+          return screen
+        }
+      }
+      guard FrameRate.time < deadline else {
+        report(
+          session, "The 5K Retina mode is unavailable. Close other virtual displays and try again.")
+        return nil
+      }
+      try await Task.sleep(nanoseconds: 50_000_000)
     }
+    return nil
+  }
+  @MainActor private func start(_ screen: SCDisplay) async throws {
     let filter = SCContentFilter(display: screen, excludingWindows: [])
     let c = SCStreamConfiguration()
     c.width = width
@@ -80,6 +93,17 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
     )
   }
   func stream(_ stream: SCStream, didStopWithError error: Error) {
+    if (error as NSError).domain == SCStreamErrorDomain,
+      (error as NSError).code == SCStreamError.Code.userStopped.rawValue
+    {
+      DispatchQueue.main.async {
+        let app = Controller.shared
+        guard app.active === self.session else { return }
+        app.setPaused(true)
+        app.end(nil)
+      }
+      return
+    }
     report(self.session, "Stream stopped: \(error)")
   }
   func stream(
@@ -93,6 +117,13 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
       return
     }
     if status == SCFrameStatus.idle.rawValue { return }
+    if status == SCFrameStatus.stopped.rawValue {
+      // Let the delegate distinguish an intentional stop from an interruption.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [session] in
+        report(session, "Screen capture stopped.")
+      }
+      return
+    }
     guard status == SCFrameStatus.complete.rawValue, let b = sample.imageBuffer,
       CVPixelBufferGetWidth(b) == width, CVPixelBufferGetHeight(b) == height,
       CVPixelBufferGetPixelFormatType(b) == kCVPixelFormatType_32BGRA
@@ -102,7 +133,11 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     let now = FrameRate.time
-    captureRate.mark(at: now)
+    let displayTime = (a[.displayTime] as? UInt64).map {
+      CMClockMakeHostTimeFromSystemUnits($0).seconds
+    }
+    let origin = displayTime.flatMap { $0 > 0 && $0 <= now ? $0 : nil } ?? now
+    captureRate.mark(at: now, started: origin)
     let damage: Damage
     if compareAll || now - lastScan >= 1 {
       damage = .full
@@ -111,7 +146,7 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
     } else {
       damage = Damage(rects: a[.dirtyRects] as? [CGRect])
     }
-    if mailbox.offer(b, damage: damage) { scheduleSend() }
+    if mailbox.offer(b, damage: damage, capturedAt: origin) { scheduleSend() }
   }
 
   private func scheduleSend() {
@@ -167,7 +202,10 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
       while true {
         let packet = try session.receive(limit: 2048)
         if session.tileRate != nil, packet == Session.decoded {
-          if try mailbox.acknowledge() { scheduleSend() }
+          let now = FrameRate.time
+          let ack = try mailbox.acknowledge(at: now)
+          if ack.resume { scheduleSend() }
+          roundTrip.mark(at: now, started: ack.capturedAt)
           continue
         }
         if session.tileRate != nil, packet == ViewerActivity.busy || packet == ViewerActivity.away {

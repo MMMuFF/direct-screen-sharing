@@ -35,7 +35,7 @@ extension Controller {
     let win = viewer?.win ?? reconnectWindow
     RelaunchState(
       time: Date(), hidden: hiddenViewer || win?.isMiniaturized == true,
-      fullscreen: win?.styleMask.contains(.fullScreen) ?? true,
+      fullscreen: hiddenViewer ? restoreFullscreen : (win?.styleMask.contains(.fullScreen) ?? true),
       background: !NSApp.isActive
     ).save()
   }

@@ -93,6 +93,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var displayDeadline: TimeInterval?
   var sessionActivity: NSObjectProtocol?
   var hiddenViewer = false
+  var restoreFullscreen = false
   var control = NSButton(checkboxWithTitle: "Allow keyboard and mouse", target: nil, action: nil)
   var alertText: String?
   var configuring = false
@@ -409,13 +410,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationDidBecomeActive(_ note: Notification) { refreshAccess() }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
+    let fullscreen = hiddenViewer && (relaunch?.fullscreen ?? restoreFullscreen)
     relaunch = nil
     hiddenViewer = false
-    if let viewer {
+    restoreFullscreen = false
+    if let viewer, !waiting {
+      if viewer.win.isMiniaturized { viewer.win.deminiaturize(nil) }
       viewer.win.makeKeyAndOrderFront(nil)
       viewer.win.makeFirstResponder(viewer.surface)
       viewer.surface.needsLayout = true
       viewer.surface.layoutSubtreeIfNeeded()
+      if fullscreen && !viewer.win.styleMask.contains(.fullScreen) {
+        viewer.win.toggleFullScreen(nil)
+      }
     } else if let reconnectWindow {
       reconnectWindow.makeKeyAndOrderFront(nil)
     } else {
@@ -651,7 +658,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.makeKeyAndOrderFront(nil)
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if sender === reconnectWindow { hiddenViewer = true }
+    if sender === reconnectWindow {
+      hiddenViewer = true
+      restoreFullscreen = sender.styleMask.contains(.fullScreen)
+    }
     if waiting && pairing == nil { cancel() }
     sender.orderOut(nil)
     return false

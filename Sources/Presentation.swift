@@ -21,6 +21,7 @@ let shader = """
 final class DisplayFrame {
   let texture: MTLTexture
   let number: Int
+  let ready = CACurrentMediaTime()
   private let gate: DispatchSemaphore
   init(_ texture: MTLTexture, number: Int, gate: DispatchSemaphore) {
     self.texture = texture
@@ -43,6 +44,7 @@ final class Presenter {
   private var viewport: MTLViewport?
   private var scheduled = false
   private var stopped = false
+  private let displayRate = FrameRate("Present")
   private let presented: (Int, Double) -> Void
 
   init(presented: @escaping (Int, Double) -> Void) throws {
@@ -126,8 +128,12 @@ final class Presenter {
     enc.endEncoding()
     cmd.addCompletedHandler { [frame] _ in withExtendedLifetime(frame) {} }
     let number = frame.number
-    drawable.addPresentedHandler { [presented] d in
-      if d.presentedTime > 0 { presented(number, d.presentedTime) }
+    let ready = frame.ready
+    drawable.addPresentedHandler { [presented, displayRate] d in
+      if d.presentedTime > 0 {
+        displayRate.mark(at: d.presentedTime, started: ready)
+        presented(number, d.presentedTime)
+      }
     }
     cmd.present(drawable)
     cmd.commit()
@@ -182,7 +188,6 @@ final class VideoReceiver {
         let start = FrameRate.time
         let gate = permits[slot]
         gate.wait()
-        let frame = DisplayFrame(textures[slot], number: number, gate: gate)
         if let tiles {
           try tiles.decode(packet, into: slot)
           events.async { [session] in
@@ -193,6 +198,7 @@ final class VideoReceiver {
         } else if let legacy {
           try legacy.decode(packet, into: buffers[slot].contents())
         }
+        let frame = DisplayFrame(textures[slot], number: number, gate: gate)
         decodeRate.mark(size: packet.count, started: start)
         presenter.submit(frame)
         if number == 0 { firstImage() }

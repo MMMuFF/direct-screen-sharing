@@ -13,6 +13,16 @@ struct Input: Codable {
   var dx = 0.0, dy = 0.0
   var phase: Int64 = 0, momentum: Int64 = 0
   var repeated = false
+  mutating func readScroll(_ event: NSEvent) {
+    kind = .scroll
+    let scale = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+    dx = event.scrollingDeltaX * scale
+    dy = event.scrollingDeltaY * scale
+    // Core Graphics and AppKit use different raw phase values. Round-trip
+    // the Core Graphics values, including zero-distance end events.
+    phase = event.cgEvent?.getIntegerValueField(.scrollWheelEventScrollPhase) ?? 0
+    momentum = event.cgEvent?.getIntegerValueField(.scrollWheelEventMomentumPhase) ?? 0
+  }
   var valid: Bool {
     (0...1).contains(x) && (0...1).contains(y) && abs(dx) <= 65536 && abs(dy) <= 65536
       && button <= 31 && (0...32).contains(clicks) && key <= 255 && (0...255).contains(phase)

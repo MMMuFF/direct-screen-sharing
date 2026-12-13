@@ -16,9 +16,7 @@ final class Surface: NSView {
   override var isOpaque: Bool { true }
 
   func setup() throws {
-    let displayRate = FrameRate("Present")
-    let presenter = try Presenter { number, time in
-      displayRate.mark(at: time)
+    let presenter = try Presenter { number, _ in
       if number == 0 { Logger().notice("First 5K frame presented") }
     }
     self.presenter = presenter
@@ -73,6 +71,9 @@ final class Surface: NSView {
             Controller.shared.window.orderOut(nil)
             let state = Controller.shared.relaunch
             Controller.shared.relaunch = nil
+            if let state, Controller.shared.hiddenViewer {
+              Controller.shared.restoreFullscreen = state.fullscreen
+            }
             if !Controller.shared.hiddenViewer {
               if !self.resuming {
                 if state?.background == true {
@@ -133,12 +134,7 @@ final class Surface: NSView {
       m.y = min(1, max(0, 1 - (p.y - imageRect.minY) / imageRect.height))
       m.button = UInt32(clamping: button)
       if scrolling {
-        m.kind = .scroll
-        let scale = e.hasPreciseScrollingDeltas ? 1.0 : 12.0
-        m.dx = e.scrollingDeltaX * scale
-        m.dy = e.scrollingDeltaY * scale
-        m.phase = e.cgEvent?.getIntegerValueField(.scrollWheelEventScrollPhase) ?? 0
-        m.momentum = e.cgEvent?.getIntegerValueField(.scrollWheelEventMomentumPhase) ?? 0
+        m.readScroll(e)
       } else {
         m.dx = e.deltaX
         m.dy = e.deltaY
@@ -225,6 +221,7 @@ final class Viewer: NSObject, NSWindowDelegate {
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     Controller.shared.hiddenViewer = true
+    Controller.shared.restoreFullscreen = sender.styleMask.contains(.fullScreen)
     surface.presenter?.resize(nil)
     sender.orderOut(nil)
     return false

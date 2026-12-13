@@ -106,25 +106,34 @@ final class CaptureMailbox<Image> {
   struct Update {
     let image: Image
     var damage: Damage
+    let capturedAt: TimeInterval
+  }
+  struct Acknowledgement {
+    let capturedAt: TimeInterval
+    let resume: Bool
   }
   private let lock = NSLock()
   private var pending: Update?
   private var stopped = false
   private var running = false
-  private var outstanding = 0
+  // Remember only timestamps, never the surfaces already on the wire.
+  private var outstanding: [TimeInterval] = []
   private var lastProgress: TimeInterval = 0
   private let limited: Bool
   init(limited: Bool) { self.limited = limited }
   private func schedule() -> Bool {
-    guard !running, !stopped, pending != nil, outstanding < 2 else { return false }
+    guard !running, !stopped, pending != nil, outstanding.count < 2 else { return false }
     running = true
     return true
   }
-  func offer(_ image: Image, damage: Damage) -> Bool {
+  func offer(
+    _ image: Image, damage: Damage,
+    capturedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+  ) -> Bool {
     lock.lock()
     defer { lock.unlock() }
     guard !stopped else { return false }
-    var update = Update(image: image, damage: damage)
+    var update = Update(image: image, damage: damage, capturedAt: capturedAt)
     if let old = pending { update.damage.include(old.damage) }
     pending = update
     return schedule()
@@ -132,31 +141,33 @@ final class CaptureMailbox<Image> {
   func take(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Update? {
     lock.lock()
     defer { lock.unlock() }
-    guard !stopped, let update = pending, outstanding < 2 else {
+    guard !stopped, let update = pending, outstanding.count < 2 else {
       running = false
       return nil
     }
     pending = nil
     if limited {
-      if outstanding == 0 { lastProgress = now }
-      outstanding += 1
+      if outstanding.isEmpty { lastProgress = now }
+      outstanding.append(update.capturedAt)
     }
     return update
   }
-  func acknowledge(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> Bool {
+  func acknowledge(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws
+    -> Acknowledgement
+  {
     lock.lock()
     defer { lock.unlock() }
-    guard limited && outstanding > 0 else { throw Fault.invalid }
-    outstanding -= 1
+    guard limited && !outstanding.isEmpty else { throw Fault.invalid }
+    let capturedAt = outstanding.removeFirst()
     lastProgress = now
-    return schedule()
+    return Acknowledgement(capturedAt: capturedAt, resume: schedule())
   }
   // A quiet desktop never expires. Recover when TCP is still alive but
   // the peer has stopped decoding an outstanding frame.
   func stalled(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    return !stopped && outstanding > 0 && now - lastProgress > 12
+    return !stopped && !outstanding.isEmpty && now - lastProgress > 12
   }
   func stop() {
     lock.lock()
