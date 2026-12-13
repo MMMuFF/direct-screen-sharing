@@ -1,5 +1,7 @@
 import AppKit
 import CryptoKit
+import OSLog
+import ServiceManagement
 
 func log(_ text: String) { NSLog("%@", text) }
 func report(_ session: Session, _ message: String) {
@@ -57,7 +59,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let discovery = Discovery()
   var role = UserDefaults.standard.string(forKey: "role").flatMap(Role.init(rawValue:))
   var choosing = false
-  var viewOnly = false
+  var viewOnly = UserDefaults.standard.bool(forKey: "viewOnly") {
+    didSet { UserDefaults.standard.set(viewOnly, forKey: "viewOnly") }
+  }
+  var lastStep: SetupStep?
+  var permissionAttempt: SetupStep?
+  var checkedAt = Date.distantPast
+  var setupStep: SetupStep {
+    guard role == .secondary else { return role == nil ? .choose : .main }
+    let screen = CGPreflightScreenCaptureAccess()
+    return SetupStep.resolve(
+      role: role, viewOnly: viewOnly, screen: screen,
+      input: screen && !viewOnly && AXIsProcessTrusted())
+  }
   var active: Session?
   var viewer: Viewer?
   var host: Host?
@@ -66,14 +80,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var previous: Peer?
   var hadLink = false
   var request: Peer?
-  var approved: Data?
-  var trustedControl = false
+  let store = PairStore()
+  var pairing: Pairing?
+  var blocked = false
+  var recovery = Recovery()
+  var statusItem: NSStatusItem?
+  var sessionActivity: NSObjectProtocol?
+  var hiddenViewer = false
   var control = NSButton(checkboxWithTitle: "Allow keyboard and mouse", target: nil, action: nil)
-  let remember = NSButton(
-    checkboxWithTitle: "Allow reconnects until I quit", target: nil, action: nil)
   var alertText: String?
   var configuring = false
-  var lastPermissions = ""
+
   var started = Date()
   var waiting = false
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -89,7 +106,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     main.addItem(
       withTitle: "Change Mac Role…", action: #selector(choose), keyEquivalent: ","
     ).target = self
-    main.addItem(withTitle: "Forget Trusted Mac", action: #selector(forget), keyEquivalent: "")
+    main.addItem(withTitle: "Forget Mac…", action: #selector(forget), keyEquivalent: "")
       .target = self
     main.addItem(.separator())
     main.addItem(
@@ -104,6 +121,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     NSApp.mainMenu = bar
     window.title = "Direct Screen Sharing"
+    window.isRestorable = false
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.isReleasedWhenClosed = false
@@ -121,10 +139,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       stack.centerYAnchor.constraint(equalTo: content.centerYAnchor, constant: 5),
       stack.widthAnchor.constraint(equalToConstant: 402),
     ])
-    if role == nil { choose() } else { home() }
-    window.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
-    Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.tick() }
+    installMenu()
+    restorePairing()
+    if !blocked {
+      registerLogin()
+      if role == nil { choose() } else { home() }
+      if pairing == nil || configuring || NSApp.isActive { showApp() }
+    }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(sessionAvailable),
+      name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+    let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in self?.tick() }
+    RunLoop.main.add(timer, forMode: .common)
 
   }
   func reset() {
@@ -180,11 +208,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   @objc func choose() {
     guard idle else { return }
-    approved = nil
+    if pairing != nil {
+      forget()
+      guard pairing == nil else { return }
+    }
+    permissionAttempt = nil
     discovery.reset()
     choosing = true
     configuring = false
-    heading("Which Mac is this?", "Choose how you’ll use this Mac. You can change it later.")
+    heading("Which Mac is this?", "The app opens at login. You can change this in the menu bar.")
     stack.addArrangedSubview(RoleButton(.main, target: self, action: #selector(selectRole(_:))))
     stack.addArrangedSubview(
       RoleButton(.secondary, target: self, action: #selector(selectRole(_:))))
@@ -193,6 +225,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     role = sender.role
     viewOnly = false
     UserDefaults.standard.set(sender.role.rawValue, forKey: "role")
+    UserDefaults.standard.synchronize()
+    registerLogin()
     home()
   }
   @objc func home() {
@@ -207,10 +241,39 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     previous = discovery.peer
     hadLink = discovery.available
-    if role == .secondary
-      && (!CGPreflightScreenCaptureAccess() || (!viewOnly && !AXIsProcessTrusted()))
-    {
-      permissions()
+    let step = setupStep
+    lastStep = step
+    Logger().notice("Setup step: \(step.rawValue,privacy:.public)")
+    if step == .screen || step == .input {
+      configuring = true
+      drawPermissions(step)
+      return
+    }
+    permissionAttempt = nil
+    if let pairing {
+      if recovery.paused {
+        heading(
+          "Sharing paused", "This Mac is still paired.",
+          model: previous?.info.model ?? "desktopcomputer", linked: false)
+        row([button("Resume", #selector(togglePause), primary: true)])
+      } else if let peer = previous, peer.info.key != pairing.remoteKey {
+        heading(
+          "Different Mac detected",
+          "The connected Mac doesn’t match the saved pairing. To switch Macs, forget the old pairing first.",
+          model: peer.info.model, linked: false)
+      } else {
+        heading(
+          previous?.info.name ?? "Waiting for your Mac",
+          previous == nil
+            ? "Sharing resumes automatically when the two Macs are connected."
+            : role == .main
+              ? (previous?.info.ready == true
+                ? "Reconnecting over Thunderbolt…" : "Waiting for the Secondary Mac…")
+              : "Paired. This Mac is ready to share.",
+          model: previous?.info.model ?? "desktopcomputer", linked: previous != nil)
+        row([button("Pause", #selector(togglePause))])
+      }
+      link("Forget Mac…", #selector(forget))
       return
     }
     if let peer = previous, peer.info.role == role {
@@ -221,7 +284,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     } else if role == .main {
       if let peer = previous {
         if peer.info.ready {
-          heading(peer.info.name, "Control this Mac over Thunderbolt.", model: peer.info.model)
+          heading(
+            peer.info.name, "Pair once to connect automatically over Thunderbolt.",
+            model: peer.info.model)
           row([button("Connect", #selector(join), primary: true)])
         } else {
           heading(
@@ -249,66 +314,111 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
           ? "Open Direct Screen Sharing on the other Mac and choose Main Mac."
           : "Click Connect on " + previous!.info.name + " to view this screen.",
         model: previous?.info.model ?? "laptopcomputer", linked: previous != nil)
-      if approved != nil { link("Forget Trusted Mac", #selector(forget)) }
+
       if viewOnly { link("Enable keyboard and mouse", #selector(enableControl)) }
     }
     link(role.title + "  ·  Change Role…", #selector(choose))
   }
   @objc func enableControl() {
     viewOnly = false
-    permissions()
+    home()
   }
   @objc func onlyView() {
     viewOnly = true
     home()
   }
-  @objc func forget() {
-    approved = nil
-    trustedControl = false
-    if idle { home() } else if host != nil { end("Trust removed.") }
+  func drawPermissions(_ step: SetupStep) {
+    let isScreen = step == .screen
+    let attempted = permissionAttempt == step
+    let headingText = isScreen ? "Share this screen" : "Use your keyboard and mouse"
+    let detail =
+      isScreen
+      ? "Allow Screen Recording so your Main Mac can see this desktop."
+      : "Allow Accessibility so you can click, scroll and type from your Main Mac."
+    let symbol = isScreen ? "rectangle.on.rectangle" : "keyboard"
+    reset()
+    let image = NSImageView()
+    image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    image.symbolConfiguration = .init(pointSize: 42, weight: .regular)
+    image.contentTintColor = .controlAccentColor
+    stack.addArrangedSubview(image)
+    _ = label(headingText, size: 22, bold: true)
+    let help = label(
+      attempted
+        ? "Turn on Direct Screen Sharing in System Settings. If macOS asks, choose Quit & Reopen. We’ll pick up here."
+        : detail)
+    stack.setCustomSpacing(20, after: help)
+    let title =
+      attempted
+      ? "Open System Settings" : (isScreen ? "Allow Screen Recording" : "Allow Accessibility")
+    row([button(title, #selector(requestPermission), primary: true)])
+    if !isScreen && pairing == nil { link("View only instead", #selector(onlyView)) }
+    link("Secondary Mac  ·  Change Role…", #selector(choose))
   }
-  @objc func permissions() {
-    guard idle, role == .secondary else { return }
-    configuring = true
-    drawPermissions()
-  }
-  func drawPermissions() {
-    let screen = CGPreflightScreenCaptureAccess()
-    let input = AXIsProcessTrusted()
-    lastPermissions = "\(screen)\(input)"
-    heading(
-      "Set up this Secondary Mac",
-      "Allow access so your Main Mac can see and control this screen. Reopen the app if macOS asks."
-    )
-    for (ok, title, action) in [
-      (screen, "Screen Recording", #selector(record)), (input, "Accessibility", #selector(access)),
-    ] {
-      let b = button((ok ? "✓  " : "Allow ") + title, action)
-      b.widthAnchor.constraint(equalToConstant: 248).isActive = true
-      b.isEnabled = !ok
-      row([b])
+  @objc func requestPermission() {
+    let step = setupStep
+    guard configuring, step == .screen || step == .input else {
+      home()
+      return
     }
-    _ = label("Accessibility enables keyboard and mouse control.", size: 12)
-    if screen && input {
-      row([button("Continue", #selector(home), primary: true)])
-    } else if screen {
-      link("Continue with viewing only", #selector(onlyView))
+    if permissionAttempt == step {
+      let pane = step == .screen ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+      NSWorkspace.shared.open(
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!)
+      return
     }
-    link("Change Role…", #selector(choose))
+    permissionAttempt = step
+    drawPermissions(step)
+    // Let macOS show its consent dialog. Opening another pane at the same
+    // time can cover that dialog on a headless Mac.
+    if step == .screen {
+      _ = CGRequestScreenCaptureAccess()
+    } else {
+      _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+    refreshAccess()
   }
-  @objc func record() {
-    if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
-    NSWorkspace.shared.open(
-      URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+  func refreshAccess() {
+    guard !blocked, idle, !choosing, role == .secondary else { return }
+    checkedAt = Date()
+    let current = setupStep
+    if current != lastStep {
+      permissionAttempt = nil
+      home()
+      if configuring && pairing != nil { window.makeKeyAndOrderFront(nil) }
+    }
   }
-  @objc func access() {
-    _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    NSWorkspace.shared.open(
-      URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+  func applicationDidBecomeActive(_ note: Notification) { refreshAccess() }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    hiddenViewer = false
+    if let viewer {
+      viewer.win.makeKeyAndOrderFront(nil)
+      viewer.win.makeFirstResponder(viewer.surface)
+      viewer.surface.needsLayout = true
+      viewer.surface.layoutSubtreeIfNeeded()
+    } else {
+      refreshAccess()
+      window.makeKeyAndOrderFront(nil)
+    }
+    return false
+  }
+  @objc func sessionAvailable() {
+    if blocked { retryKey() } else { refreshAccess() }
+  }
+  @objc func wake() {
+    discovery.reset()
+    if blocked {
+      retryKey()
+      return
+    }
+    if !idle { end(nil) }
+    recovery.connected()
   }
   func tick() {
-    guard !choosing, let role else { return }
-    do { try discovery.poll(role, ready: !configuring) } catch {
+    guard !blocked, !choosing, let role else { return }
+    if Date().timeIntervalSince(checkedAt) > 0.75 { refreshAccess() }
+    do { try discovery.poll(role, ready: !configuring && !recovery.paused) } catch {
       discovery.reset()
       if !idle {
         end("Thunderbolt disconnected.")
@@ -316,24 +426,36 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
     }
     if !idle {
-      if waiting && Date().timeIntervalSince(started) > 120 { end("The request timed out.") }
-      return
-    }
-    if configuring {
-      _ = discovery.incoming()
-      if lastPermissions != "\(CGPreflightScreenCaptureAccess())\(AXIsProcessTrusted())" {
-        drawPermissions()
+      // TCP keepalives detect a lost cable even when the desktop is still.
+      // Discovery packets can be delayed while either app is in the background.
+      if waiting && Date().timeIntervalSince(started) > (pairing == nil ? 120 : 20) {
+        end("The request timed out.")
       }
       return
     }
+    if configuring || recovery.paused {
+      _ = discovery.incoming()
+      return
+    }
     if role == .secondary, let (wire, peer) = discovery.incoming(), peer.info.role == .main {
+      if let pairing, !pairing.matches(peer.info.key, role: role) {
+        wire.stop()
+        return
+      }
       begin(peer, incoming: wire)
+      return
+    }
+    if role == .main, recovery.shouldResume(pair: pairing, peer: discovery.peer, at: Date()),
+      let current = discovery.peer
+    {
+      begin(current, incoming: nil)
       return
     }
     if alertText == nil && (previous != discovery.peer || hadLink != discovery.available) { home() }
   }
   @objc func join() {
-    guard idle, let peer = discovery.peer, role?.canView(peer.info.role) == true, peer.info.ready
+    guard idle, pairing == nil, let peer = discovery.peer, role?.canView(peer.info.role) == true,
+      peer.info.ready
     else {
       home()
       return
@@ -344,6 +466,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     idle = false
     waiting = true
     started = Date()
+    sessionActivity = ProcessInfo.processInfo.beginActivity(
+      options: .userInitiatedAllowingIdleSystemSleep, reason: "Direct screen sharing session")
     request = peer
     generation += 1
     let token = generation
@@ -377,43 +501,49 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   func ask(_ peer: Peer, _ session: Session) {
-    if !viewOnly && approved == peer.info.key && CGPreflightScreenCaptureAccess()
-      && (!trustedControl || AXIsProcessTrusted())
-    {
-      startSharing(session, control: trustedControl)
+    if let pairing {
+      guard pairing.matches(peer.info.key, role: .secondary), CGPreflightScreenCaptureAccess(),
+        !pairing.control || (!viewOnly && AXIsProcessTrusted())
+      else {
+        end(nil)
+        return
+      }
+      startSharing(session, control: pairing.control)
       return
     }
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
     heading(
-      "Share with \(peer.info.name)?", "Only allow a request you just started on your Main Mac.")
+      "Pair with this Mac?",
+      "\(peer.info.name) will be able to reconnect and access this Mac automatically whenever both apps are running over Thunderbolt."
+    )
     control.state = viewOnly ? .off : .on
     control.isEnabled = !viewOnly
-    remember.state = .off
     stack.addArrangedSubview(control)
-    stack.addArrangedSubview(remember)
-    row([button("Decline", #selector(cancel)), button("Allow", #selector(allow))])
+    row([button("Decline", #selector(cancel)), button("Pair & Allow", #selector(allow))])
   }
   @objc func allow() {
     guard let session = active, let peer = request, waiting else { return }
     let enabled = control.state == .on
     guard CGPreflightScreenCaptureAccess(), !enabled || AXIsProcessTrusted() else {
       end("Set up permissions on this Mac, then reconnect.")
-      permissions()
+      home()
       return
     }
-    if remember.state == .on {
-      approved = peer.info.key
-      trustedControl = enabled
-    }
+    guard savePair(peer, control: enabled) else { return }
+    if !enabled { viewOnly = true }
     startSharing(session, control: enabled)
   }
   func startSharing(_ session: Session, control: Bool) {
     waiting = false
+    recovery.connected()
+    statusItem?.button?.image = NSImage(
+      systemSymbolName: "rectangle.on.rectangle.fill", accessibilityDescription: "Sharing screen")
     heading(
       control ? "Sharing with control" : "Sharing for viewing",
       "The other Mac is connected over Thunderbolt.", model: request?.info.model)
-    row([button("Stop Sharing", #selector(cancel))])
+    row([button("Pause Sharing", #selector(togglePause))])
+    window.orderOut(nil)
     do { try session.send(Data([control ? 1 : 0])) } catch {
       end("The viewer disconnected.")
       return
@@ -423,7 +553,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   func waitForApproval(_ peer: Peer, _ session: Session) {
     heading(
-      "Waiting for approval", "Click Allow on \(peer.info.name).", model: peer.info.model)
+      pairing == nil ? "Waiting for approval" : "Reconnecting…",
+      pairing == nil ? "Click Pair & Allow on \(peer.info.name)." : peer.info.name,
+      model: peer.info.model)
     row([button("Cancel", #selector(cancel))])
     DispatchQueue.global(qos: .userInitiated).async {
       do {
@@ -431,6 +563,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard answer == Data([0]) || answer == Data([1]) else { throw Fault.invalid }
         DispatchQueue.main.async {
           guard self.active === session else { return }
+          guard self.savePair(peer, control: answer == Data([1])) else { return }
           self.heading("Opening display…", peer.info.name, model: peer.info.model)
           self.row([self.button("Cancel", #selector(self.cancel))])
           do { self.viewer = try Viewer(session, control: answer == Data([1])) } catch {
@@ -443,11 +576,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   @objc func cancel() {
-    if host != nil { approved = nil }
+    if pairing != nil { setPaused(true) }
     end(nil)
   }
   func end(_ message: String?) {
     generation += 1
+    if let sessionActivity { ProcessInfo.processInfo.endActivity(sessionActivity) }
+    sessionActivity = nil
     let old = active
     active = nil
     old?.wire.stop()
@@ -456,6 +591,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     viewer?.stop()
     viewer = nil
     request = nil
+    statusItem?.button?.image = NSImage(
+      systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Direct Screen Sharing")
+    if pairing != nil {
+      recovery.retry(after: Date())
+      home()
+      if configuring { window.makeKeyAndOrderFront(nil) }
+      return
+    }
     home()
     if let message {
       alertText = message
@@ -464,8 +607,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     window.makeKeyAndOrderFront(nil)
   }
-  func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if waiting && pairing == nil { cancel() }
+    sender.orderOut(nil)
+    return false
+  }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   func applicationWillTerminate(_ note: Notification) {
+    generation += 1
     active?.wire.stop()
     host?.stop()
   }

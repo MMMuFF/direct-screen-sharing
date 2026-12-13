@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 export MACOSX_DEPLOYMENT_TARGET = 14.0
 APP := build/bundle
-CORE := Sources/Role.swift Sources/Discovery.swift Sources/Transport.swift Sources/Frames.swift Sources/Input.swift
+CORE := Sources/Pairing.swift Sources/Role.swift Sources/Discovery.swift Sources/Transport.swift Sources/Frames.swift Sources/Input.swift
 .PHONY: all test clean
 all: build/app.stamp
 

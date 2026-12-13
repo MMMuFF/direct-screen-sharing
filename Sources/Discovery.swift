@@ -10,7 +10,7 @@ struct Beacon: Codable, Equatable {
   let model: String
   let key: Data
   var valid: Bool {
-    service == "DSS3" && key.count == 32 && !name.isEmpty && name.count <= 64
+    service == "DSS4" && key.count == 32 && !name.isEmpty && name.count <= 64
       && name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
       && ["macmini", "laptopcomputer", "desktopcomputer"].contains(model)
   }
@@ -23,7 +23,7 @@ struct Beacon: Codable, Equatable {
       : (CGDisplayIsBuiltin(CGMainDisplayID()) != 0
         || name.localizedCaseInsensitiveContains("MacBook") ? "laptopcomputer" : "desktopcomputer")
     return Beacon(
-      role: role, ready: ready, service: "DSS3", name: name.isEmpty ? "Mac" : name, model: model,
+      role: role, ready: ready, service: "DSS4", name: name.isEmpty ? "Mac" : name, model: model,
       key: key)
   }
 }
@@ -33,7 +33,7 @@ struct Peer: Equatable {
   let info: Beacon
 }
 final class Discovery {
-  let identity = Curve25519.KeyAgreement.PrivateKey()
+  var identity = Curve25519.KeyAgreement.PrivateKey()
   private var udp: Wire?
   private var listener: Wire?
   private var ip = ""

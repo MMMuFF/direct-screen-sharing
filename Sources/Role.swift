@@ -85,3 +85,15 @@ final class RoleButton: NSButton {
       ])
   }
 }
+
+// Read effective grants from macOS each time setup resumes.
+enum SetupStep: String {
+  case choose, main, screen, input, ready
+  static func resolve(role: Role?, viewOnly: Bool, screen: Bool, input: Bool) -> SetupStep {
+    guard let role else { return .choose }
+    if role == .main { return .main }
+    guard screen else { return .screen }
+    if !viewOnly && !input { return .input }
+    return .ready
+  }
+}

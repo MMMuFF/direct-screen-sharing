@@ -91,17 +91,57 @@ func pixels() throws {
     signal(SIGPIPE, SIG_IGN)
     precondition(
       !Beacon(
-        role: .main, ready: true, service: "DSS3", name: "", model: "desktopcomputer", key: Data()
+        role: .main, ready: true, service: "DSS4", name: "", model: "desktopcomputer", key: Data()
       ).valid)
     precondition(
       !Beacon(
-        role: .main, ready: true, service: "DSS3", name: "Example", model: "unknown",
+        role: .main, ready: true, service: "DSS4", name: "Example", model: "unknown",
         key: randomData(32)
       ).valid)
     precondition(Role.main.canView(.secondary))
     precondition(
       !Role.secondary.canView(.main) && !Role.main.canView(.main)
         && !Role.secondary.canView(.secondary))
+    for video in [false, true] {
+      for ax in [false, true] {
+        for viewOnly in [false, true] {
+          func resolve(_ role: Role?) -> SetupStep {
+            SetupStep.resolve(role: role, viewOnly: viewOnly, screen: video, input: ax)
+          }
+          precondition(resolve(nil) == .choose)
+          precondition(resolve(.main) == .main)
+          let expected: SetupStep = !video ? .screen : (ax || viewOnly ? .ready : .input)
+          precondition(resolve(.secondary) == expected)
+        }
+      }
+    }
+    print("PASS 24 combinations of launch role, view-only, screen and input permissions")
+    let remote = randomData(32)
+    let paired = Pairing(role: .main, privateKey: randomData(32), remoteKey: remote, control: true)
+    let saved = try JSONDecoder().decode(Pairing.self, from: JSONEncoder().encode(paired))
+    func candidate(_ key: Data, ready: Bool = true) -> Peer {
+      Peer(
+        ip: "127.0.0.1",
+        info: Beacon(
+          role: .secondary, ready: ready, service: "DSS4", name: "Mac", model: "desktopcomputer",
+          key: key))
+    }
+    var recovery = Recovery()
+    let now = Date()
+    let valid = candidate(remote)
+    precondition(recovery.shouldResume(pair: saved, peer: valid, at: now))
+    precondition(!recovery.shouldResume(pair: saved, peer: candidate(randomData(32)), at: now))
+    precondition(
+      !recovery.shouldResume(pair: saved, peer: candidate(remote, ready: false), at: now))
+    precondition(!recovery.shouldResume(pair: saved, peer: nil, at: now))
+    precondition(!recovery.shouldResume(pair: nil, peer: valid, at: now))
+    recovery.retry(after: now)
+    precondition(!recovery.shouldResume(pair: saved, peer: valid, at: now))
+    precondition(recovery.shouldResume(pair: saved, peer: valid, at: now.addingTimeInterval(2)))
+    recovery.connected()
+    recovery.paused = true
+    precondition(!recovery.shouldResume(pair: saved, peer: valid, at: now))
+    print("PASS pairing round trip, wrong peer, missing cable, permissions, retry and pause")
     try pair()
     try pair(true)
     print("PASS discovery validation, roles, mutual authentication, corruption, disconnect")

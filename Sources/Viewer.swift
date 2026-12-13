@@ -85,6 +85,8 @@ final class Surface: NSView {
         let frame = try session.receive(limit: frameBytes + bands * 4)
         try decoder.decode(frame, into: buffers[slot].contents())
       } catch {
+        // A failed read never reaches the renderer that returns this buffer.
+        gate.signal()
         report(self.session, error.localizedDescription)
         return
       }
@@ -95,11 +97,14 @@ final class Surface: NSView {
         }
         if self.cached == nil {
           Controller.shared.waiting = false
+          Controller.shared.recovery.connected()
           Controller.shared.window.orderOut(nil)
-          self.window?.makeKeyAndOrderFront(nil)
-          self.window?.makeFirstResponder(self)
-          NSApp.activate(ignoringOtherApps: true)
-          if !CommandLine.arguments.contains("--window") { self.window?.toggleFullScreen(nil) }
+          if !Controller.shared.hiddenViewer {
+            self.window?.makeKeyAndOrderFront(nil)
+            self.window?.makeFirstResponder(self)
+            NSApp.activate(ignoringOtherApps: true)
+            if !CommandLine.arguments.contains("--window") { self.window?.toggleFullScreen(nil) }
+          }
         }
         self.cached = tex
         self.render(tex, gate)
@@ -108,7 +113,9 @@ final class Surface: NSView {
     }
   }
   func render(_ t: MTLTexture, _ gate: DispatchSemaphore? = nil) {
-    guard let drawable = metal.nextDrawable(), let cmd = queue.makeCommandBuffer() else {
+    guard window?.isVisible == true, let drawable = metal.nextDrawable(),
+      let cmd = queue.makeCommandBuffer()
+    else {
       gate?.signal()
       return
     }
@@ -241,5 +248,9 @@ final class Viewer: NSObject, NSWindowDelegate {
     win.delegate = nil
     win.orderOut(nil)
   }
-  func windowWillClose(_ note: Notification) { Controller.shared.cancel() }
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    Controller.shared.hiddenViewer = true
+    sender.orderOut(nil)
+    return false
+  }
 }

@@ -116,8 +116,12 @@ final class Wire {
     setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4)
     setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, 4)
     setsockopt(client, SOL_SOCKET, SO_KEEPALIVE, &yes, 4)
-    var idle: Int32 = 10
+    var idle: Int32 = 5
     setsockopt(client, IPPROTO_TCP, TCP_KEEPALIVE, &idle, 4)
+    var interval: Int32 = 2
+    var probes: Int32 = 3
+    setsockopt(client, IPPROTO_TCP, TCP_KEEPINTVL, &interval, 4)
+    setsockopt(client, IPPROTO_TCP, TCP_KEEPCNT, &probes, 4)
     var timeout = timeval(tv_sec: 8, tv_usec: 0)
     setsockopt(
       client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
@@ -165,11 +169,11 @@ final class Session {
     let other = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peer)
     let shared = try identity.sharedSecretFromKeyAgreement(with: other)
     let local = identity.publicKey.rawRepresentation
-    // Fresh per-connection challenges under the per-launch key agreement.
+    // Fresh per-connection challenges under the paired key agreement.
     let mine = randomData(32)
     try wire.send(mine)
     let theirs = try wire.readExactly(32)
-    var context = Data("DSS3".utf8)
+    var context = Data("DSS4".utf8)
     context.append(host ? local + peer : peer + local)
     context.append(host ? mine + theirs : theirs + mine)
     func derive(_ role: String) -> SymmetricKey {
