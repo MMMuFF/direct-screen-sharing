@@ -30,4 +30,4 @@ If a workflow is interrupted, rerun it for the same draft ID while the commit is
 
 ## Local checks
 
-`make test-update` runs a disposable app on the signed-in Mac. It uses a unique identifier, a temporary signing key and a loopback-only server. It verifies deferral during use, automatic relaunch, saved state and rejection of a modified feed or ZIP. It never uses real pairing keys or release credentials.
+`make test-update` runs a disposable app on the signed-in Mac. It uses a unique identifier, a temporary signing key and a loopback-only server. It checks that the app waits during use, relaunches with saved state and rejects modified downloads and downgrades. It also cuts a download short and simulates an unavailable server, then verifies that the next check can install the update. It never uses real pairing keys or release credentials.

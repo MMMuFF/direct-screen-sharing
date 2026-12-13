@@ -54,7 +54,8 @@ def exercise(root, mode, server, seed, key):
                 SUFeedURL=url + feed, SUPublicEDKey=key, LSUIElement=True)
     info.pop("CFBundleIconFile", None)
     current = make_app(root, info, 1)
-    next_app = make_app(package, info, 2)
+    offered = {"downgrade": 0, "same": 1}.get(mode, 2)
+    next_app = make_app(package, info, offered)
     target = next_app / "Contents/Info.plist"
     public = root / "PublicKey"
     public.write_text(key)
@@ -71,12 +72,14 @@ def exercise(root, mode, server, seed, key):
         blob = bytearray(file.read_bytes())
         blob[len(blob) // 2] ^= 1
         file.write_bytes(blob)
-    if mode != "good":
+    if mode in ("bad-feed", "bad-zip"):
         if subprocess.run(verify).returncode == 0:
             raise RuntimeError("Verifier accepted tampered release")
     server.package = package
+    server.mode = mode
     server.requests = []
-    process = subprocess.Popen([current / "Contents/MacOS/Probe"])
+    executable = current / "Contents/MacOS/Probe"
+    process = subprocess.Popen([executable])
     try:
         def alive():
             if process.poll() is not None:
@@ -85,33 +88,53 @@ def exercise(root, mode, server, seed, key):
                 raise RuntimeError("Updater did not start")
             return True
 
-        wait_for(lambda: alive() and feed in server.requests, "No update check")
-        if mode != "bad-feed":
-            wait_for(lambda: alive() and archive in server.requests, "No ZIP request")
-        if mode == "good":
-            wait_for(lambda: alive() and (root / "staged").exists(), "Update not staged")
-            time.sleep(2.5)
-            alive()
-            if (root / "restarting").exists():
-                raise RuntimeError("Interrupted an active session")
-            (root / "quiet").touch()
-            wait_for((root / "launched-2").exists, "New version did not launch")
-            wait_for((root / "restored").exists, "Did not restore the prior state")
-            process.wait(timeout=10)
-        else:
+        def check_request(expect_zip):
+            wait_for(lambda: alive() and feed in server.requests, "No update check")
+            if expect_zip:
+                wait_for(lambda: alive() and archive in server.requests, "No ZIP request")
+
+        def check_installed(expected):
+            installed = plistlib.loads((current / "Contents/Info.plist").read_bytes())
+            if installed["CFBundleVersion"] != str(expected):
+                raise RuntimeError("Unexpected version on disk")
+            run("codesign", "--verify", "--strict", "--deep", current)
+
+        download = mode in ("good", "bad-zip", "interrupted")
+        check_request(download)
+        if mode != "good":
             time.sleep(5)
             alive()
-            if mode == "bad-feed" and archive in server.requests:
-                raise RuntimeError("Client trusted an invalid feed")
+            if not download and archive in server.requests:
+                raise RuntimeError("Client downloaded an ineligible update")
             if (root / "staged").exists() or (root / "restarting").exists():
-                raise RuntimeError("Client accepted corrupt release")
+                raise RuntimeError("Client staged an invalid update")
             (root / "finish").touch()
-            process.wait(timeout=10)
-        installed = plistlib.loads((current / "Contents/Info.plist").read_bytes())
-        if installed["CFBundleVersion"] != ("2" if mode == "good" else "1"):
-            raise RuntimeError("Unexpected version on disk")
-        run("codesign", "--verify", "--strict", "--deep", current)
-        print("PASS", mode, "installed build", installed["CFBundleVersion"], flush=True)
+            if process.wait(timeout=10) != 0:
+                raise RuntimeError("Probe did not shut down cleanly")
+            check_installed(1)
+            if mode not in ("offline", "interrupted"):
+                print("PASS", mode, "kept build 1", flush=True)
+                return
+            # Simulate the next launch when an automatic check is due. Only
+            # the disposable, randomly named app's check date is changed.
+            (root / "finish").unlink()
+            run("defaults", "delete", identifier, "SULastCheckTime")
+            server.mode = "good"
+            server.requests = []
+            process = subprocess.Popen([executable])
+            check_request(True)
+
+        wait_for(lambda: alive() and (root / "staged").exists(), "Update not staged")
+        time.sleep(2.5)
+        alive()
+        if (root / "restarting").exists():
+            raise RuntimeError("Interrupted an active session")
+        (root / "quiet").touch()
+        wait_for((root / "launched-2").exists, "New version did not launch")
+        wait_for((root / "restored").exists, "Did not restore the prior state")
+        process.wait(timeout=10)
+        check_installed(2)
+        print("PASS", mode, "installed build 2", flush=True)
     finally:
         if process.poll() is None:
             process.terminate()
@@ -125,13 +148,20 @@ class Server(http.server.BaseHTTPRequestHandler):
         if name not in (feed, archive):
             self.send_error(404)
             return
+        self.server.requests.append(name)
+        if self.server.mode == "offline":
+            self.send_error(503)
+            return
         payload = (self.server.package / name).read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", "application/xml" if name == feed else "application/zip")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
-        self.server.requests.append(name)
+        if self.server.mode == "interrupted" and name == archive:
+            self.wfile.write(payload[:len(payload) // 3])
+            self.close_connection = True
+        else:
+            self.wfile.write(payload)
 
 
 if __name__ == "__main__":
@@ -144,7 +174,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Server) as srv:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            for mode in ["good", "bad-feed", "bad-zip"]:
+            for mode in ["good", "bad-feed", "bad-zip", "same", "downgrade",
+                         "offline", "interrupted"]:
                 exercise(Path(tmp) / mode, mode, srv, seed, key)
         finally:
             srv.shutdown()
