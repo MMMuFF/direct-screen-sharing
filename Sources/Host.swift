@@ -1,5 +1,6 @@
 import AppKit
 import CoreMedia
+import OSLog
 import ScreenCaptureKit
 
 final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -8,16 +9,27 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
   let control = Control()
   let display: CGDirectDisplayID
   var stream: SCStream?
-  let encoder = Encoder()
+  private lazy var legacy = Encoder()
+  private var tiles: TileEncoder?
+  private var reference: CVPixelBuffer?
+  private let mailbox: CaptureMailbox<CVPixelBuffer>
+  var stalled: Bool { mailbox.stalled() }
+  private let sender = DispatchQueue(label: "display.send", qos: .userInteractive)
+  // Written exclusively on the serial capture callback queue.
+  private var compareAll = true
+  private var lastScan = 0.0
+  private let captureRate = FrameRate("Capture")
+  private let transmitRate = FrameRate("Encode and send")
   let captureQueue = DispatchQueue(label: "capture", qos: .userInteractive)
-  let packed = UnsafeMutableRawPointer.allocate(byteCount: frameBytes, alignment: 64)
+  private var packed: UnsafeMutableRawPointer?
   init(session: Session, control: Bool) {
     self.session = session
     controlEnabled = control
-    display = makeDisplay()
+    mailbox = CaptureMailbox(limited: session.tileRate != nil)
+    display = makeDisplay(UInt32(session.tileRate ?? 60))
     super.init()
   }
-  deinit { packed.deallocate() }
+  deinit { packed?.deallocate() }
   func run() {
     guard display != 0 else {
       report(self.session, "macOS could not create the virtual display.")
@@ -53,13 +65,18 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
     c.pixelFormat = kCVPixelFormatType_32BGRA
     c.colorSpaceName = CGColorSpace.displayP3
     c.showsCursor = !controlEnabled
-    c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-    c.queueDepth = 3
+    // Use the actual virtual display cadence. The two extra surfaces cover
+    // our immutable reference and the one waiting capture.
+    c.minimumFrameInterval = .zero
+    c.queueDepth = session.tileRate == nil ? 3 : 5
     let stream = SCStream(filter: filter, configuration: c, delegate: self)
     self.stream = stream
     try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
     try await stream.startCapture()
-    log("5K capture active")
+    let hz = CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0
+    Logger().notice(
+      "5K capture active at \(hz, privacy: .public) Hz, tiles \(self.session.tileRate != nil,privacy:.public)"
+    )
   }
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     report(self.session, "Stream stopped: \(error)")
@@ -67,32 +84,91 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
   func stream(
     _ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType
   ) {
-    guard let b = sample.imageBuffer, CVPixelBufferGetWidth(b) == width,
-      CVPixelBufferGetHeight(b) == height
-    else { return }
     guard
       let arr = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
-        as? [[SCStreamFrameInfo: Any]], let a = arr.first, let status = a[.status] as? Int,
-      status == SCFrameStatus.complete.rawValue
-    else { return }
-    guard CVPixelBufferLockBaseAddress(b, .readOnly) == kCVReturnSuccess else { return }
-    defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
-    guard let p = CVPixelBufferGetBaseAddress(b) else { return }
-    let pitch = CVPixelBufferGetBytesPerRow(b)
+        as? [[SCStreamFrameInfo: Any]], let a = arr.first, let status = a[.status] as? Int
+    else {
+      compareAll = true
+      return
+    }
+    if status == SCFrameStatus.idle.rawValue { return }
+    guard status == SCFrameStatus.complete.rawValue, let b = sample.imageBuffer,
+      CVPixelBufferGetWidth(b) == width, CVPixelBufferGetHeight(b) == height,
+      CVPixelBufferGetPixelFormatType(b) == kCVPixelFormatType_32BGRA
+    else {
+      compareAll = true
+      return
+    }
 
-    do {
-      if pitch == strideBytes {
-        try session.send(encoder.encode(p))
-      } else if pitch >= strideBytes {
-        for y in 0..<height { memcpy(packed + y * strideBytes, p + y * pitch, strideBytes) }
-        try session.send(encoder.encode(packed))
+    let now = FrameRate.time
+    captureRate.mark(at: now)
+    let damage: Damage
+    if compareAll || now - lastScan >= 1 {
+      damage = .full
+      lastScan = now
+      compareAll = false
+    } else {
+      damage = Damage(rects: a[.dirtyRects] as? [CGRect])
+    }
+    if mailbox.offer(b, damage: damage) { scheduleSend() }
+  }
+
+  private func scheduleSend() {
+    sender.async { [weak self] in
+      guard let self else { return }
+      do {
+        while let update = self.mailbox.take() {
+          try autoreleasepool { try self.transmit(update) }
+        }
+      } catch {
+        self.mailbox.stop()
+        report(self.session, error.localizedDescription)
       }
-    } catch { report(self.session, error.localizedDescription) }
+    }
+  }
+
+  private func transmit(_ update: CaptureMailbox<CVPixelBuffer>.Update) throws {
+    let start = FrameRate.time
+    let image = update.image
+    guard session.tileRate != nil else {
+      let packet = try image.withPixels { src -> Data in
+        guard let base = src.pixels else { throw Fault.invalid }
+        if src.pitch == strideBytes { return legacy.encode(base) }
+        let buffer = packed ?? .allocate(byteCount: frameBytes, alignment: 64)
+        packed = buffer
+        for y in 0..<height {
+          memcpy(buffer + y * strideBytes, base + y * src.pitch, strideBytes)
+        }
+        return legacy.encode(buffer)
+      }
+      try session.send(packet)
+      transmitRate.mark(size: packet.count, started: start)
+      return
+    }
+    if tiles == nil { tiles = try TileEncoder() }
+    guard let tiles else { throw Fault.unavailable }
+    let packet = try image.withPixels { src in
+      guard let reference else {
+        return try tiles.encode(src, previous: nil, damage: .full)
+      }
+      return try reference.withPixels { old in
+        try tiles.encode(src, previous: old, damage: update.damage)
+      }
+    }
+    // Unlock both IOSurfaces before any blocking I/O. Only successfully
+    // encoded images become references. A send error tears down the session.
+    reference = image
+    try session.sendFrame(packet)
+    transmitRate.mark(size: packet.count, started: start)
   }
   func inputs() {
     do {
       while true {
         let packet = try session.receive(limit: 2048)
+        if session.tileRate != nil, packet == Session.decoded {
+          if try mailbox.acknowledge() { scheduleSend() }
+          continue
+        }
         guard controlEnabled else { continue }
         let m = try JSONDecoder().decode(Input.self, from: packet)
         guard m.valid else { throw Fault.invalid }
@@ -106,9 +182,24 @@ final class Host: NSObject, SCStreamOutput, SCStreamDelegate {
     } catch { report(self.session, error.localizedDescription) }
   }
   func stop() {
+    mailbox.stop()
     session.wire.stop()
     if display != 0 { control.release(CGDisplayBounds(display)) }
     stream?.stopCapture(completionHandler: nil)
     releaseDisplay()
+  }
+}
+
+extension CVPixelBuffer {
+  fileprivate func withPixels<Result>(_ body: (DSSImage) throws -> Result) throws -> Result {
+    guard CVPixelBufferLockBaseAddress(self, .readOnly) == kCVReturnSuccess else {
+      throw Fault.unavailable
+    }
+    defer { CVPixelBufferUnlockBaseAddress(self, .readOnly) }
+    let pitch = CVPixelBufferGetBytesPerRow(self)
+    guard let p = CVPixelBufferGetBaseAddress(self), pitch >= strideBytes,
+      CVPixelBufferGetDataSize(self) >= pitch * height
+    else { throw Fault.invalid }
+    return try body(DSSImage(pixels: p, pitch: pitch))
   }
 }

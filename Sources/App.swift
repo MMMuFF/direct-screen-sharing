@@ -428,6 +428,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if !idle {
       // TCP keepalives detect a lost cable even when the desktop is still.
       // Discovery packets can be delayed while either app is in the background.
+      if host?.stalled == true {
+        end("The viewer stopped responding.")
+        return
+      }
       if waiting && Date().timeIntervalSince(started) > (pairing == nil ? 120 : 20) {
         end("The request timed out.")
       }
@@ -472,6 +476,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     generation += 1
     let token = generation
     let identity = discovery.identity
+    let rate = incoming == nil ? Viewer.targetScreen?.maximumFramesPerSecond ?? 60 : 120
+    let offer = peer.info.tiles == 1 ? rate : nil
     if incoming == nil {
       heading("Connecting…", peer.info.name, model: peer.info.model)
       row([button("Cancel", #selector(cancel))])
@@ -480,7 +486,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       do {
         let wire = try incoming ?? Wire.connect(peer.ip, listen: false)
         let session = try Session(
-          wire, identity: identity, peer: peer.info.key, host: incoming != nil)
+          wire, identity: identity, peer: peer.info.key, host: incoming != nil, offerRate: offer)
         DispatchQueue.main.async {
           guard self.generation == token else {
             wire.stop()

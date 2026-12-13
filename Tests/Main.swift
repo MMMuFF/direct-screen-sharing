@@ -147,6 +147,8 @@ func pixels() throws {
     print("PASS discovery validation, roles, mutual authentication, corruption, disconnect")
     try inputs()
     print("PASS pointer, key, drag, scroll axes, phases, momentum, invalid ranges")
+    try streamingTests()
+    try tileTests()
     try pixels()
     print("PASS lossless 5K, reuse, noise, last pixel, truncation and invalid lengths")
   }

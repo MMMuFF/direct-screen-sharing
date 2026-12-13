@@ -13,6 +13,7 @@ enum Fault: String, Error, LocalizedError {
     "Could not connect. Check Local Network access on both Macs and try again."
   case closed = "The other Mac disconnected or stopped responding."
   case invalid = "The received data failed validation. Start a new session."
+  case unavailable = "This Mac couldn’t allocate the display buffers."
   case busy = "Another session is already listening."
   var errorDescription: String? { rawValue }
 }
@@ -164,7 +165,13 @@ final class Session {
   let wire: Wire
   let tx: SymmetricKey, rx: SymmetricKey
   private var sent: UInt64 = 0, received: UInt64 = 0
-  init(_ wire: Wire, identity: Curve25519.KeyAgreement.PrivateKey, peer: Data, host: Bool) throws {
+  // A nil rate selects the 0.2 wire format. Only switch after *both* ends
+  // authenticate support, even if an outdated discovery packet is received.
+  private(set) var tileRate: Int?
+  init(
+    _ wire: Wire, identity: Curve25519.KeyAgreement.PrivateKey, peer: Data, host: Bool,
+    offerRate: Int? = nil
+  ) throws {
     self.wire = wire
     let other = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peer)
     let shared = try identity.sharedSecretFromKeyAgreement(with: other)
@@ -182,8 +189,17 @@ final class Session {
     }
     tx = derive(host ? "display" : "input")
     rx = derive(host ? "input" : "display")
-    try send(Data("ready".utf8))
-    guard try receive(limit: 5) == Data("ready".utf8) else { throw Fault.invalid }
+    let legacy = Data("ready".utf8)
+    let magic = Data("TIL1".utf8)
+    let offer = offerRate.map { UInt8(min(120, max(60, $0))) }
+    try send(offer.map { magic + Data([$0]) } ?? legacy)
+    let answer = try receive(limit: 5)
+    if answer != legacy {
+      guard answer.count == 5, answer.starts(with: magic), let rate = answer.last,
+        (60...120).contains(rate)
+      else { throw Fault.invalid }
+      if let offer { tileRate = Int(min(offer, rate)) }
+    }
     wire.readTimeout(0)
   }
   private func counter(_ value: UInt64) -> Data {
@@ -193,8 +209,12 @@ final class Session {
     let box = try AES.GCM.seal(plain, using: tx, authenticating: counter(sent))
     guard let data = box.combined else { throw Fault.invalid }
     let header = withUnsafeBytes(of: UInt32(data.count).bigEndian) { Data($0) }
-    try wire.send(header)
-    try wire.send(data)
+    if data.count <= 2048 {
+      try wire.send(header + data)
+    } else {
+      try wire.send(header)
+      try wire.send(data)
+    }
     sent += 1
   }
   func receive(limit: Int) throws -> Data {
@@ -206,5 +226,37 @@ final class Session {
     let data = try AES.GCM.open(box, using: rx, authenticating: counter(received))
     received += 1
     return data
+  }
+
+  // Encrypt in bounded records. The viewer can authenticate one piece while
+  // the host is still sending the next. A short final record ends the frame.
+  static let chunkBytes = 512 * 1024
+  static let decoded = Data([0])
+  func sendFrame(_ packet: UnsafeRawBufferPointer) throws {
+    guard packet.count >= 4, packet.count <= DSSPacketLimit, let base = packet.baseAddress
+    else { throw Fault.invalid }
+    var offset = 0
+    while true {
+      let count = min(Self.chunkBytes, packet.count - offset)
+      let chunk = Data(
+        bytesNoCopy: UnsafeMutableRawPointer(mutating: base + offset),
+        count: count, deallocator: .none)
+      try send(chunk)
+      if count < Self.chunkBytes { break }
+      offset += count
+    }
+  }
+  func receiveFrame() throws -> Data {
+    var packet = try receive(limit: Self.chunkBytes)
+    if packet.count == Self.chunkBytes {
+      packet.reserveCapacity(Int(DSSPacketLimit))
+      while true {
+        let part = try receive(limit: min(Self.chunkBytes, Int(DSSPacketLimit) - packet.count))
+        packet.append(part)
+        if part.count < Self.chunkBytes { break }
+      }
+    }
+    guard packet.count >= 4 else { throw Fault.invalid }
+    return packet
   }
 }

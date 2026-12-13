@@ -9,6 +9,7 @@ struct Beacon: Codable, Equatable {
   let name: String
   let model: String
   let key: Data
+  var tiles: Int? = nil
   var valid: Bool {
     service == "DSS4" && key.count == 32 && !name.isEmpty && name.count <= 64
       && name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
@@ -24,7 +25,7 @@ struct Beacon: Codable, Equatable {
         || name.localizedCaseInsensitiveContains("MacBook") ? "laptopcomputer" : "desktopcomputer")
     return Beacon(
       role: role, ready: ready, service: "DSS4", name: name.isEmpty ? "Mac" : name, model: model,
-      key: key)
+      key: key, tiles: 1)
   }
 }
 

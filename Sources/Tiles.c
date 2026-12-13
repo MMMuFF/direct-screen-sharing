@@ -1,0 +1,575 @@
+#include "Tiles.h"
+#include <arm_neon.h>
+#include <compression.h>
+#include <dispatch/dispatch.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+  W = DSSTileWidth,
+  H = DSSTileHeight,
+  Columns = DSSColumns,
+  Rows = DSSRows,
+  Width = W * Columns,
+  Height = H * Rows,
+  Pitch = Width * 4,
+  TileBytes = W * H * 4,
+  Solid = 0xffff,
+  RGB = 0x8000
+};
+
+// Wire format on Apple silicon (little endian). A motion vector followed by
+// strictly increasing tile IDs. Rectangles are relative to the tile. Size zero
+// copies the shifted rectangle from the previous *complete* frame. A solid
+// carries one BGRA value. Values above 0x8000 flag packed opaque colors.
+// Otherwise the bytes are raw or a smaller LZ4 block.
+typedef struct {
+  int16_t dx, dy;
+} Motion;
+typedef struct {
+  uint16_t index, size;
+  uint8_t x, y, w, h;
+} Record;
+_Static_assert(sizeof(Record) == 8 && sizeof(Motion) == 4, "Wire layout");
+
+static inline const uint8_t *at(DSSImage image, int x, int y) {
+  return (const uint8_t *)image.pixels + y * image.pitch + x * 4;
+}
+static inline bool inside(int x, int y, int w, int h) {
+  return x >= 0 && x + w <= Width && y >= 0 && y + h <= Height;
+}
+static bool equalRect(const uint8_t *a, size_t sa, const uint8_t *b, size_t sb,
+                      int w, int h) {
+  for (int i = 0; i < h; ++i)
+    if (memcmp(a + i * sa, b + i * sb, w * 4))
+      return false;
+  return true;
+}
+static void copyRect(uint8_t *dst, size_t ds, const uint8_t *src, size_t ss,
+                     int w, int h) {
+  for (int i = 0; i < h; ++i)
+    memcpy(dst + i * ds, src + i * ss, w * 4);
+}
+
+// Index a few horizontal lines of the reference and probe along perpendicular
+// lines in the new frame. A large moving window intersects both sets of lines,
+// even when it travels hundreds of pixels diagonally between two captures.
+// The hash is only a search accelerator. All copied rectangles are verified.
+enum { Entries = 32768 };
+static inline unsigned fingerprint(const uint8_t *p) {
+  uint64_t first, last;
+  memcpy(&first, p, 8);
+  memcpy(&last, p + 8, 8);
+  if (first == last)
+    return 0;
+  return ((first ^ last) * UINT64_C(0x9e3779b97f4a7c15)) >> 49;
+}
+
+// Flat two-color patterns can match at dozens of offsets. Avoid accepting
+// one as the motion of the entire desktop before inspecting textured areas.
+static bool textured(const uint8_t *p) {
+  uint32_t first, second;
+  memcpy(&first, p, 4);
+  second = first;
+  for (int i = 1; i < 16; ++i) {
+    uint32_t v;
+    memcpy(&v, p + 4 * i, 4);
+    if (v != first) {
+      if (second != first && second != v)
+        return true;
+      second = v;
+    }
+  }
+  return false;
+}
+
+static Motion translation(DSSImage now, DSSImage old, const uint64_t *dirty,
+                          int *table) {
+  Motion none = {0};
+  if (!old.pixels)
+    return none;
+  int area = 0;
+  for (int i = 0; i < Rows; ++i)
+    area += __builtin_popcountll(dirty[i]);
+  if (area < 8)
+    return none;
+
+  // Most scrolling is vertical. Test that case before building the index.
+  // Four lines of text can have the same pixels at multiple offsets, so
+  // require a second independent match before selecting an offset.
+  Motion best = none;
+  int probes = 0;
+  for (int i = 0; i < Rows * Columns; ++i) {
+    int id = (i * 487 + 939) % (Rows * Columns);
+    int col = id % Columns, row = id / Columns;
+    if (!(dirty[row] & (1ULL << col)))
+      continue;
+    int x = col * W + W / 2, y = row * H + H / 2;
+    const uint8_t *p = at(now, x, y);
+    if (!fingerprint(p) || !memcmp(p, at(old, x, y), 32))
+      continue;
+    if (++probes > 8)
+      break;
+    if ((best.dx || best.dy) && textured(p) &&
+        inside(x + best.dx, y + best.dy, 32, 4) &&
+        equalRect(p, now.pitch, at(old, x + best.dx, y + best.dy), old.pitch,
+                  32, 4))
+      return best;
+    for (int d = 1; d <= 320; ++d) {
+      if (y >= d &&
+          equalRect(p, now.pitch, at(old, x, y - d), old.pitch, 32, 4)) {
+        best = (Motion){0, -d};
+        goto next;
+      }
+      if (y + d <= Height - 4 &&
+          equalRect(p, now.pitch, at(old, x, y + d), old.pitch, 32, 4)) {
+        best = (Motion){0, d};
+        goto next;
+      }
+    }
+    // Common drag distances. This also catches text with repetitive
+    // four-pixel fingerprints that would evict one another in the index.
+    if (!textured(p))
+      continue;
+    for (int step = 0; step <= 96; ++step) {
+      int yy = y + ((step & 1) ? -(step + 1) / 2 : step / 2);
+      if (yy < 0 || yy > Height - 4)
+        continue;
+      for (int xx = x - 64; xx <= x + 64 && xx <= Width - 32; ++xx) {
+        const uint8_t *q = at(old, xx, yy);
+        if (!memcmp(p, q, 16) && equalRect(p, now.pitch, q, old.pitch, 32, 4)) {
+          best = (Motion){xx - x, yy - y};
+          goto next;
+        }
+      }
+    }
+  next:;
+  }
+  if (!probes || area < 24)
+    return best;
+  memset(table, 0, Entries * sizeof(*table));
+  for (int y = 81; y < Height; y += 157) {
+    if (!dirty[y / H])
+      continue;
+    const uint8_t *p = at(old, 0, y);
+    for (int x = 0; x <= Width - 8; ++x) {
+      unsigned key = fingerprint(p + x * 4);
+      if (key)
+        table[key] = y * Width + x;
+    }
+  }
+  Motion candidates[12];
+  int count = 0;
+  for (int y = 0; y < Height; y++) {
+    if (!dirty[y / H])
+      continue;
+    for (int x = 125; x <= Width - 8; x += 231) {
+      if (!(dirty[y / H] & (1ULL << (x / W))))
+        continue;
+      const uint8_t *p = at(now, x, y);
+      const int index = table[fingerprint(p)];
+      if (!index)
+        continue;
+      int xx = index % Width, yy = index / Width;
+      if ((x == xx && y == yy) || !inside(xx, yy, 32, 4) ||
+          !inside(x, y, 32, 4) ||
+          !equalRect(p, now.pitch, at(old, xx, yy), old.pitch, 32, 4) ||
+          !memcmp(p, at(old, x, y), 32))
+        continue;
+      Motion found = {xx - x, yy - y};
+      for (int i = 0; i < count; i++) {
+        if (candidates[i].dx == found.dx && candidates[i].dy == found.dy)
+          return found;
+      }
+      if (count == 12)
+        count = 0;
+      candidates[count++] = found;
+    }
+  }
+  return best;
+}
+
+// Lossless 16-pixel groups for opaque, high-detail imagery. Each of G, B-G,
+// R-G is represented by a constant, a base plus 4-bit offsets, or 16 bytes.
+// The color transform wraps in both directions. It never rounds or subsamples.
+static inline unsigned writeChannel(uint8_t **p, uint8x16_t v) {
+  uint8_t min = vminvq_u8(v), max = vmaxvq_u8(v);
+  if (max == min) {
+    *(*p)++ = min;
+    return 0;
+  }
+  if (max - min < 16) {
+    *(*p)++ = min;
+    uint8x16_t residual = vsubq_u8(v, vdupq_n_u8(min));
+    vst1_u8(*p, vorr_u8(vget_low_u8(residual),
+                        vshl_n_u8(vget_high_u8(residual), 4)));
+    *p += 8;
+    return 1;
+  }
+  vst1q_u8(*p, v);
+  *p += 16;
+  return 2;
+}
+
+static size_t packRGB(uint8_t *out, const uint8_t *src, size_t size) {
+  if (size < 1024 || size % 64)
+    return 0;
+  // LZ4 is much better on text or flat fills. Probe across the tile.
+  int repeats = 0;
+  for (size_t i = 0; i < 32; ++i) {
+    const uint8_t *a = src + ((i * (size / 4 - 1)) / 32) * 4;
+    repeats += !memcmp(a, a + 4, 4);
+  }
+  if (repeats > 9)
+    return 0;
+  uint8_t *p = out;
+  uint8x16_t bias = vdupq_n_u8(128);
+  uint8x16_t alpha = vdupq_n_u8(255);
+  for (size_t i = 0; i < size; i += 64) {
+    uint8x16x4_t bgra = vld4q_u8(src + i);
+    alpha = vandq_u8(alpha, bgra.val[3]);
+    uint8x16_t base = vsubq_u8(bgra.val[1], bias);
+    uint8_t *tag = p++;
+    unsigned g = writeChannel(&p, bgra.val[1]);
+    unsigned b = writeChannel(&p, vsubq_u8(bgra.val[0], base));
+    unsigned r = writeChannel(&p, vsubq_u8(bgra.val[2], base));
+    *tag = g | (b << 2) | (r << 4);
+  }
+  return vminvq_u8(alpha) == 255 ? p - out : 0;
+}
+
+static inline bool readChannel(const uint8_t **p, const uint8_t *end,
+                               unsigned type, uint8x16_t *v) {
+  if (type == 0) {
+    if (*p == end)
+      return false;
+    *v = vdupq_n_u8(*(*p)++);
+  } else if (type == 1) {
+    if (end - *p < 9)
+      return false;
+    uint8x16_t min = vdupq_n_u8(*(*p)++);
+    uint8x8_t offsets = vld1_u8(*p);
+    *p += 8;
+    *v = vaddq_u8(min, vcombine_u8(vand_u8(offsets, vdup_n_u8(15)),
+                                   vshr_n_u8(offsets, 4)));
+  } else if (type == 2) {
+    if (end - *p < 16)
+      return false;
+    *v = vld1q_u8(*p);
+    *p += 16;
+  } else
+    return false;
+  return true;
+}
+
+static bool unpackRGB(uint8_t *out, size_t bytes, const uint8_t *p,
+                      size_t length) {
+  const uint8_t *end = p + length;
+  if (bytes % 64)
+    return false;
+  for (size_t i = 0; i < bytes; i += 64) {
+    if (p == end)
+      return false;
+    unsigned tag = *p++;
+    uint8x16_t g, b, r;
+    if (!readChannel(&p, end, tag & 3, &g) ||
+        !readChannel(&p, end, (tag >> 2) & 3, &b) ||
+        !readChannel(&p, end, tag >> 4, &r))
+      return false;
+    uint8x16_t base = vsubq_u8(g, vdupq_n_u8(128));
+    uint8x16x4_t bgra = {
+        {vaddq_u8(b, base), g, vaddq_u8(r, base), vdupq_n_u8(255)}};
+    vst4q_u8(out + i, bgra);
+  }
+  return p == end;
+}
+
+typedef struct {
+  size_t size;
+  uint8_t *scratch;
+  uint8_t packed[TileBytes];
+  uint8_t data[DSSRowCapacity];
+} Lane;
+
+struct DSSTiles {
+  DSSImage image, previous;
+  const uint64_t *dirty;
+  Motion shift;
+  int table[Entries];
+  Lane lanes[Rows];
+  uint8_t packet[DSSPacketLimit];
+};
+DSSTiles *DSSCreateTiles(void) {
+  DSSTiles *t = calloc(1, sizeof(DSSTiles));
+  if (!t)
+    return NULL;
+  size_t size = compression_encode_scratch_buffer_size(COMPRESSION_LZ4_RAW);
+  for (int i = 0; i < Rows; ++i) {
+    t->lanes[i].scratch = malloc(size);
+    if (!t->lanes[i].scratch) {
+      DSSFreeTiles(t);
+      return NULL;
+    }
+  }
+  return t;
+}
+void DSSFreeTiles(DSSTiles *t) {
+  if (!t)
+    return;
+  for (int i = 0; i < Rows; ++i)
+    free(t->lanes[i].scratch);
+  free(t);
+}
+
+// Trim matching rows and columns. Most caret changes fit in a few hundred
+// bytes. This also isolates the moving part of a tile at the edge of a window.
+static bool trim(Record *r, const uint8_t *a, size_t sa, const uint8_t *b,
+                 size_t sb) {
+  int y = 0, bottom = H, left = W, right = 0;
+  while (y < H && !memcmp(a + y * sa, b + y * sb, W * 4))
+    y++;
+  if (y == H)
+    return false;
+  while (bottom > y + 1 &&
+         !memcmp(a + (bottom - 1) * sa, b + (bottom - 1) * sb, W * 4))
+    bottom--;
+  for (int i = y; i < bottom && (left || right < W); ++i) {
+    const uint8_t *s = a + i * sa, *d = b + i * sb;
+    for (int x = 0; x < left; x++) {
+      if (memcmp(s + x * 4, d + x * 4, 4)) {
+        left = x;
+        break;
+      }
+    }
+    for (int x = W; x > right; x--) {
+      if (memcmp(s + (x - 1) * 4, d + (x - 1) * 4, 4)) {
+        right = x;
+        break;
+      }
+    }
+  }
+  r->x = left;
+  r->y = y;
+  r->w = right - left;
+  r->h = bottom - y;
+  return true;
+}
+
+static void encodeRow(void *context, size_t row) {
+  DSSTiles *t = context;
+  Lane *lane = &t->lanes[row];
+  size_t size = 0;
+  DSSImage now = t->image, old = t->previous;
+  const int dx = t->shift.dx, dy = t->shift.dy;
+  if (old.pixels && now.pitch == Pitch && old.pitch == Pitch &&
+      t->dirty[row] == UINT64_MAX &&
+      !memcmp(at(now, 0, row * H), at(old, 0, row * H), Pitch * H)) {
+    lane->size = 0;
+    return;
+  }
+  for (int col = 0; col < Columns; ++col) {
+    if (old.pixels && !(t->dirty[row] & (1ULL << col)))
+      continue;
+    int x = col * W, y = (int)row * H;
+    Record record = {row * Columns + col, 0, 0, 0, W, H};
+    const uint8_t *src = at(now, x, y);
+    if (old.pixels) {
+      // Promote a fully shifted tile to one copy. Adjacent copies can be
+      // combined into long sequential reads on the viewer.
+      if ((dx || dy) && inside(x + dx, y + dy, W, H) &&
+          equalRect(src, now.pitch, at(old, x + dx, y + dy), old.pitch, W, H)) {
+        memcpy(lane->data + size, &record, sizeof(record));
+        size += sizeof(record);
+        continue;
+      }
+      if (!trim(&record, src, now.pitch, at(old, x, y), old.pitch))
+        continue;
+      x += record.x;
+      y += record.y;
+      src = at(now, x, y);
+      if ((dx || dy) && inside(x + dx, y + dy, record.w, record.h) &&
+          equalRect(src, now.pitch, at(old, x + dx, y + dy), old.pitch,
+                    record.w, record.h)) {
+        memcpy(lane->data + size, &record, sizeof(record));
+        size += sizeof(record);
+        continue;
+      }
+    }
+    const size_t bytes = record.w * record.h * 4;
+    uint8_t *out = lane->data + size + sizeof(record);
+    copyRect(lane->packed, record.w * 4, src, now.pitch, record.w, record.h);
+    size_t n;
+    if (!memcmp(lane->packed, lane->packed + 4, bytes - 4)) {
+      memcpy(out, lane->packed, 4);
+      record.size = Solid;
+      n = 4;
+    } else if ((n = packRGB(out, lane->packed, bytes))) {
+      record.size = RGB | n;
+    } else {
+      n = compression_encode_buffer(out, bytes - 1, lane->packed, bytes,
+                                    lane->scratch, COMPRESSION_LZ4_RAW);
+      if (!n) {
+        memcpy(out, lane->packed, bytes);
+        n = bytes;
+      }
+      record.size = n;
+    }
+    memcpy(lane->data + size, &record, sizeof(record));
+    size += sizeof(record) + n;
+  }
+  lane->size = size;
+}
+
+size_t DSSEncode(DSSTiles *t, DSSImage image, DSSImage previous,
+                 const uint64_t *dirty, const void **output) {
+  if (!t || !dirty || !output || !image.pixels || image.pitch < Pitch ||
+      (previous.pixels && previous.pitch < Pitch))
+    return 0;
+  t->image = image;
+  t->previous = previous;
+  t->dirty = dirty;
+  t->shift = translation(image, previous, dirty, t->table);
+  memcpy(t->packet, &t->shift, sizeof(Motion));
+  dispatch_apply_f(Rows, DISPATCH_APPLY_AUTO, t, encodeRow);
+  t->image = t->previous = (DSSImage){0};
+  t->dirty = NULL;
+  size_t bytes = sizeof(Motion);
+  for (int i = 0; i < Rows; ++i) {
+    Lane *lane = &t->lanes[i];
+    memcpy(t->packet + bytes, lane->data, lane->size);
+    bytes += lane->size;
+  }
+  *output = t->packet;
+  return bytes;
+}
+
+typedef struct {
+  uint8_t *out;
+  const uint8_t *previous;
+  const uint64_t *stale;
+  Motion shift;
+  struct {
+    const uint8_t *start;
+    uint64_t changes;
+    bool invalid;
+  } rows[Rows];
+} Decode;
+
+static void decodeRow(void *context, size_t row) {
+  Decode *d = context;
+  uint64_t mask = d->rows[row].changes | d->stale[row];
+  if (!mask)
+    return;
+  const uint8_t *p = d->rows[row].start;
+  uint8_t scratch[TileBytes + 1];
+  for (int col = 0; col < Columns; ++col) {
+    uint64_t bit = 1ULL << col;
+    if (!(mask & bit))
+      continue;
+    int x = col * W, y = (int)row * H;
+    int start = y * Pitch + x * 4;
+    Record r = {0};
+    if (d->rows[row].changes & bit) {
+      memcpy(&r, p, sizeof(Record));
+      p += sizeof(Record);
+    }
+    if ((d->stale[row] & bit) && (r.w < W || r.h < H))
+      copyRect(d->out + start, Pitch, d->previous + start, Pitch, W, H);
+    if (!r.w)
+      continue;
+    x += r.x;
+    y += r.y;
+    uint8_t *dst = d->out + y * Pitch + x * 4;
+    int span = r.w;
+    if (r.w == W && r.h == H && (!r.size || r.size == Solid)) {
+      int step = r.size == Solid ? 4 : 0;
+      while (col + 1 < Columns &&
+             (d->rows[row].changes & (1ULL << (col + 1)))) {
+        Record next;
+        memcpy(&next, p + step, sizeof(Record));
+        if (next.w != W || next.h != H || r.size != next.size ||
+            (step && memcmp(p, p + step + sizeof(Record), 4)))
+          break;
+        ++col;
+        span += W;
+        p += step + sizeof(Record);
+      }
+    }
+    if (!r.size) {
+      copyRect(dst, Pitch,
+               d->previous + (y + d->shift.dy) * Pitch + (x + d->shift.dx) * 4,
+               Pitch, span, r.h);
+    } else if (r.size == Solid) {
+      for (int i = 0; i < r.h; ++i)
+        memset_pattern4(dst + i * Pitch, p, span * 4);
+      p += 4;
+    } else {
+      const size_t bytes = r.w * r.h * 4;
+      const uint8_t *tile = p;
+      if (r.size > RGB) {
+        r.size -= RGB;
+        if (!unpackRGB(scratch, bytes, p, r.size)) {
+          d->rows[row].invalid = true;
+          return;
+        }
+        tile = scratch;
+      } else if (r.size < bytes) {
+        if (compression_decode_buffer(scratch, bytes + 1, p, r.size, NULL,
+                                      COMPRESSION_LZ4_RAW) != bytes) {
+          d->rows[row].invalid = true;
+          return;
+        }
+        tile = scratch;
+      }
+      copyRect(dst, Pitch, tile, r.w * 4, r.w, r.h);
+      p += r.size;
+    }
+  }
+}
+
+bool DSSDecode(const void *packet, size_t count, void *output,
+               const void *previous, const uint64_t *stale, uint64_t *changed) {
+  if (!packet || !output || !stale || !changed || count < sizeof(Motion) ||
+      count > DSSPacketLimit || output == previous)
+    return false;
+  Decode d = {.out = output, .previous = previous, .stale = stale};
+  const uint8_t *p = packet, *end = p + count;
+  memcpy(&d.shift, p, sizeof(Motion));
+  p += sizeof(Motion);
+  int last = -1;
+  // Validate all coordinates and all record boundaries before parallel writes.
+  while (p < end) {
+    if (end - p < (ptrdiff_t)sizeof(Record))
+      return false;
+    Record r;
+    memcpy(&r, p, sizeof(Record));
+    const int row = r.index / Columns, col = r.index % Columns;
+    if (r.index <= last || row >= Rows || !r.w || !r.h || r.x + r.w > W ||
+        r.y + r.h > H)
+      return false;
+    if (!previous && (r.index != last + 1 || r.w != W || r.h != H || !r.size))
+      return false;
+    if (!r.size && !inside(col * W + r.x + d.shift.dx,
+                           row * H + r.y + d.shift.dy, r.w, r.h))
+      return false;
+    const int bytes =
+        r.size == Solid ? 4 : (r.size > RGB ? r.size - RGB : r.size);
+    if (!d.rows[row].start)
+      d.rows[row].start = p;
+    p += sizeof(Record);
+    if (bytes > r.w * r.h * 4 || bytes > end - p)
+      return false;
+    p += bytes;
+    d.rows[row].changes |= 1ULL << col;
+    last = r.index;
+  }
+  if (!previous && last != Rows * Columns - 1)
+    return false;
+  dispatch_apply_f(Rows, DISPATCH_APPLY_AUTO, &d, decodeRow);
+  for (int i = 0; i < Rows; ++i) {
+    if (d.rows[i].invalid)
+      return false;
+    changed[i] = d.rows[i].changes;
+  }
+  return true;
+}

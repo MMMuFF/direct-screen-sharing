@@ -24,9 +24,11 @@
 @property(readonly) CGDirectDisplayID displayID;
 @end
 static CGVirtualDisplay *display;
-void releaseDisplay(void) {display=nil;}
-CGDirectDisplayID makeDisplay(void) {
-  if (!NSClassFromString(@"CGVirtualDisplayMode") || !NSClassFromString(@"CGVirtualDisplaySettings")) return 0;
+void releaseDisplay(void) { display = nil; }
+CGDirectDisplayID makeDisplay(unsigned int refreshRate) {
+  if (!NSClassFromString(@"CGVirtualDisplayMode") ||
+      !NSClassFromString(@"CGVirtualDisplaySettings"))
+    return 0;
   CGVirtualDisplayDescriptor *d =
       [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
   d.name = @"Direct 5K";
@@ -49,6 +51,17 @@ CGDirectDisplayID makeDisplay(void) {
   settings.modes = @[ [[NSClassFromString(@"CGVirtualDisplayMode") alloc]
       initWithWidth:2560
              height:1440
-        refreshRate:60.0] ];
-  return [display applySettings:settings] ? display.displayID : 0;
+        refreshRate:refreshRate] ];
+  if ([display applySettings:settings])
+    return display.displayID;
+  if (refreshRate != 60) {
+    settings.modes = @[ [[NSClassFromString(@"CGVirtualDisplayMode") alloc]
+        initWithWidth:2560
+               height:1440
+          refreshRate:60.0] ];
+    if ([display applySettings:settings])
+      return display.displayID;
+  }
+  display = nil;
+  return 0;
 }

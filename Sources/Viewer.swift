@@ -1,157 +1,96 @@
 import AppKit
 import Metal
+import OSLog
 import QuartzCore
 
-let shader = """
-  #include <metal_stdlib>
-  using namespace metal;
-  struct Raster { float4 position [[position]]; float2 uv; };
-  vertex Raster vs(uint index [[vertex_id]]) {
-   float2 uv=float2((index<<1)&2,index&2);
-   return {float4(uv*float2(2,-2)+float2(-1,1),0,1),uv};
-  }
-  fragment float4 fs(Raster r [[stage_in]],texture2d<float> source [[texture(0)]]) {
-   constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-   return float4(source.sample(s,r.uv).rgb,1);
-  }
-  """
 final class Surface: NSView {
-  let metal = CAMetalLayer()
-  let gpu = MTLCreateSystemDefaultDevice()!
+  var presenter: Presenter?
   let events = DispatchQueue(label: "input", qos: .userInteractive)
   var session: Session!
   var canControl = false
   var buttons = Set<Int>()
   var imageRect = CGRect.zero
-  var cached: MTLTexture?
-  var pipeline: MTLRenderPipelineState!
-  var queue: MTLCommandQueue!
-  var frames = 0
-  var start: Double = 0
-  var presented = 0
   var lastSize = CGSize.zero
-  let decoder = Decoder()
   override var acceptsFirstResponder: Bool { true }
+  override var isOpaque: Bool { true }
+
   func setup() throws {
+    let displayRate = FrameRate("Present")
+    let presenter = try Presenter { number, time in
+      displayRate.mark(at: time)
+      if number == 0 { Logger().notice("First 5K frame presented") }
+    }
+    self.presenter = presenter
     wantsLayer = true
-    layer = metal
-    metal.device = gpu
-    metal.pixelFormat = .bgra8Unorm
-    metal.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
-    metal.maximumDrawableCount = 3
-    queue = gpu.makeCommandQueue()!
-    let lib = try gpu.makeLibrary(source: shader, options: nil)
-    let d = MTLRenderPipelineDescriptor()
-    d.vertexFunction = lib.makeFunction(name: "vs")
-    d.fragmentFunction = lib.makeFunction(name: "fs")
-    d.colorAttachments[0].pixelFormat = metal.pixelFormat
-    pipeline = try gpu.makeRenderPipelineState(descriptor: d)
+    layer = presenter.layer
   }
+
   override func layout() {
     super.layout()
+    guard let presenter else { return }
     let size = convertToBacking(bounds).size
-    guard size.width > 0, size.height > 0 else { return }
-    metal.contentsScale = window?.backingScaleFactor ?? 2
-    metal.drawableSize = size
+    guard size.width > 0, size.height > 0 else {
+      presenter.resize(nil)
+      return
+    }
+    presenter.layer.contentsScale = window?.backingScaleFactor ?? 2
+    presenter.layer.drawableSize = size
     let scale = min(bounds.width / CGFloat(width), bounds.height / CGFloat(height))
     let w = CGFloat(width) * scale
     let h = CGFloat(height) * scale
     imageRect = CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
     if size != lastSize {
-      log("Viewer backing \(size), 1:1 = \(size.width==5120 && size.height==2880)")
+      Logger().notice(
+        "Viewer backing \(Int(size.width), privacy:.public) × \(Int(size.height), privacy:.public)")
       lastSize = size
     }
-    if let t = cached { render(t) }
+    updateViewport()
   }
-  func receive() {
-    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-    descriptor.storageMode = .shared
-    descriptor.usage = .shaderRead
-    let buffers = (0..<4).map { _ in
-      gpu.makeBuffer(length: frameBytes, options: .storageModeShared)!
-    }
-    let textures = buffers.map {
-      $0.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: strideBytes)!
-    }
-    let permits = (0..<4).map { _ in DispatchSemaphore(value: 1) }
-    var i = 0
-    while true {
-      let slot = i % 4
-      let gate = permits[slot]
-      let tex = textures[slot]
-      gate.wait()
-      do {
-        let frame = try session.receive(limit: frameBytes + bands * 4)
-        try decoder.decode(frame, into: buffers[slot].contents())
-      } catch {
-        // A failed read never reaches the renderer that returns this buffer.
-        gate.signal()
-        report(self.session, error.localizedDescription)
-        return
-      }
-      DispatchQueue.main.async {
-        guard Controller.shared.active === self.session else {
-          gate.signal()
-          return
-        }
-        if self.cached == nil {
-          Controller.shared.waiting = false
-          Controller.shared.recovery.connected()
-          Controller.shared.window.orderOut(nil)
-          if !Controller.shared.hiddenViewer {
-            self.window?.makeKeyAndOrderFront(nil)
-            self.window?.makeFirstResponder(self)
-            NSApp.activate(ignoringOtherApps: true)
-            if !CommandLine.arguments.contains("--window") { self.window?.toggleFullScreen(nil) }
-          }
-        }
-        self.cached = tex
-        self.render(tex, gate)
-      }
-      i += 1
-    }
-  }
-  func render(_ t: MTLTexture, _ gate: DispatchSemaphore? = nil) {
-    guard window?.isVisible == true, let drawable = metal.nextDrawable(),
-      let cmd = queue.makeCommandBuffer()
+
+  func updateViewport() {
+    guard let window, window.isVisible, !window.isMiniaturized, !imageRect.isEmpty
     else {
-      gate?.signal()
+      presenter?.resize(nil)
       return
     }
-    let pass = MTLRenderPassDescriptor()
-    pass.colorAttachments[0].texture = drawable.texture
-    pass.colorAttachments[0].loadAction = .clear
-    pass.colorAttachments[0].storeAction = .store
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
-    let enc = cmd.makeRenderCommandEncoder(descriptor: pass)!
     let r = convertToBacking(imageRect)
-    enc.setViewport(
+    presenter?.resize(
       MTLViewport(
         originX: r.minX, originY: r.minY, width: r.width, height: r.height, znear: 0, zfar: 1))
-    enc.setRenderPipelineState(pipeline)
-    enc.setFragmentTexture(t, index: 0)
-    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-    enc.endEncoding()
-    cmd.addCompletedHandler { _ in gate?.signal() }
-    drawable.addPresentedHandler { d in
-      let at = d.presentedTime
-      DispatchQueue.main.async {
-        if at > 0 {
-          self.presented += 1
-          if self.presented == 1 { log("First 5K frame presented") }
-        }
-      }
-    }
-    cmd.present(drawable)
-    cmd.commit()
   }
+
+  func start() {
+    guard let presenter, let session else { return }
+    let receiver = VideoReceiver(session: session, presenter: presenter, events: events)
+    DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+      do {
+        try receiver.receive {
+          DispatchQueue.main.async { [weak self] in
+            guard let self, Controller.shared.active === session else { return }
+            Controller.shared.waiting = false
+            Controller.shared.recovery.connected()
+            Controller.shared.window.orderOut(nil)
+            if !Controller.shared.hiddenViewer {
+              self.window?.makeKeyAndOrderFront(nil)
+              self.window?.makeFirstResponder(self)
+              self.needsLayout = true
+              self.layoutSubtreeIfNeeded()
+              NSApp.activate(ignoringOtherApps: true)
+              if !CommandLine.arguments.contains("--window") { self.window?.toggleFullScreen(nil) }
+            }
+          }
+        }
+      } catch { report(session, error.localizedDescription) }
+    }
+  }
+
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   func send(_ m: Input) {
     guard canControl else { return }
+    let active = session!
     events.async {
-      do { try self.session.send(JSONEncoder().encode(m)) } catch {
-        report(self.session, error.localizedDescription)
+      do { try active.send(JSONEncoder().encode(m)) } catch {
+        report(active, error.localizedDescription)
       }
     }
   }
@@ -212,6 +151,9 @@ final class Surface: NSView {
   }
 }
 final class Viewer: NSObject, NSWindowDelegate {
+  static var targetScreen: NSScreen? {
+    NSScreen.screens.first(where: { $0.localizedName.contains("Studio Display") }) ?? NSScreen.main
+  }
   var monitor: Any?
   let win: NSWindow
   let surface = Surface(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
@@ -219,8 +161,7 @@ final class Viewer: NSObject, NSWindowDelegate {
     win = NSWindow(
       contentRect: surface.bounds, styleMask: [.titled, .closable, .resizable, .miniaturizable],
       backing: .buffered, defer: false,
-      screen: NSScreen.screens.first(where: { $0.localizedName.contains("Studio Display") })
-        ?? NSScreen.main)
+      screen: Self.targetScreen)
     super.init()
     try surface.setup()
     surface.session = session
@@ -237,19 +178,24 @@ final class Viewer: NSObject, NSWindowDelegate {
       guard let self else { return e }
       return self.surface.input(e)
     }
-    DispatchQueue.global(qos: .userInteractive).async { self.surface.receive() }
+    surface.start()
   }
   func windowDidResignKey(_ note: Notification) {
     surface.buttons.removeAll()
     surface.send(Input(kind: .release))
   }
+  func windowDidMiniaturize(_ note: Notification) { surface.presenter?.resize(nil) }
+  func windowDidDeminiaturize(_ note: Notification) { surface.updateViewport() }
   func stop() {
     if let monitor { NSEvent.removeMonitor(monitor) }
     win.delegate = nil
-    win.orderOut(nil)
+    surface.presenter?.stop()
+    win.contentView = nil
+    win.close()
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     Controller.shared.hiddenViewer = true
+    surface.presenter?.resize(nil)
     sender.orderOut(nil)
     return false
   }
