@@ -44,6 +44,9 @@ if [[ "$status" != Accepted ]]; then
 fi
 unlink "$tmp/notary.p8"
 xcrun stapler staple -q "$app"
+# A private build umask must not make the installed app or its ticket
+# unreadable by a second login on the same Mac. Only the app is public.
+chmod -R a+rX,go-w "$app"
 xcrun stapler validate -q "$app"
 syspolicy_check distribution "$app"
 pack "$assets/$archive"

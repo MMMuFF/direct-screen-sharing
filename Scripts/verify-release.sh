@@ -11,6 +11,22 @@ version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
 base="https://github.com/$repo/releases"
 archive=Direct-Screen-Sharing.zip
 build/Verify "$assets" "$base/download/v$version/$archive" Info.plist Release/PublicKey
+python3 - "$assets/$archive" <<'PY'
+from pathlib import PurePosixPath
+import stat, sys, zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for entry in archive.infolist():
+        path = PurePosixPath(entry.filename)
+        if not path.parts or path.parts[0] != "Direct Screen Sharing.app" or ".." in path.parts:
+            raise SystemExit("Unexpected file outside the app.")
+        mode = entry.external_attr >> 16
+        if stat.S_ISLNK(mode):
+            continue
+        required = 0o005 if entry.is_dir() or mode & 0o100 else 0o004
+        if mode & required != required or mode & 0o022:
+            raise SystemExit(f"Unexpected permissions for {path}")
+PY
 ditto -x -k "$assets/$archive" "$tmp"
 codesign --verify --deep --strict "$app"
 codesign --verify -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
