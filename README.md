@@ -1,3 +1,5 @@
+![Mission Control showing the local Desktop beside the full-screen Direct Screen Sharing Space](docs/spaces.png)
+
 # Direct Screen Sharing
 
 Use a second Mac as a full-screen desktop over Thunderbolt. Keep your display, keyboard and mouse connected to the Mac in front of you.
