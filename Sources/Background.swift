@@ -19,26 +19,34 @@ extension Controller: NSMenuDelegate {
     func add(_ title: String, _ selector: Selector) {
       menu.addItem(withTitle: title, action: selector, keyEquivalent: "").target = self
     }
-    add(viewer == nil ? "Open Direct Screen Sharing" : "Show Remote Desktop", #selector(showApp))
+    add(
+      viewer == nil
+        ? NSLocalizedString("Open Direct Screen Sharing", comment: "")
+        : NSLocalizedString("Show Remote Desktop", comment: ""), #selector(showApp))
     if pairing != nil {
-      add(recovery.paused ? "Resume" : "Pause", #selector(togglePause))
-      add("Forget Mac…", #selector(forget))
+      add(
+        recovery.paused
+          ? NSLocalizedString("Resume", comment: "") : NSLocalizedString("Pause", comment: ""),
+        #selector(togglePause))
+      add(NSLocalizedString("Forget Mac…", comment: ""), #selector(forget))
     }
     menu.addItem(.separator())
     let status = SMAppService.mainApp.status
     if status == .requiresApproval {
-      add("Approve Login Item…", #selector(loginSettings))
+      add(NSLocalizedString("Approve Login Item…", comment: ""), #selector(loginSettings))
     } else {
-      add("Open at Login", #selector(toggleLogin))
+      add(NSLocalizedString("Open at Login", comment: ""), #selector(toggleLogin))
       menu.items.last?.state = status == .enabled ? .on : .off
     }
-    if idle && !blocked { add("Change Mac Role…", #selector(choose)) }
+    if idle && !blocked {
+      add(NSLocalizedString("Change Mac Role…", comment: ""), #selector(choose))
+    }
     if let updates {
       menu.addItem(.separator())
       updates.addItems(to: menu)
     }
     menu.addItem(.separator())
-    add("Quit Direct Screen Sharing", #selector(quit))
+    add(NSLocalizedString("Quit Direct Screen Sharing", comment: ""), #selector(quit))
   }
   @objc func quit() { NSApp.terminate(nil) }
   @objc func showApp() {
@@ -97,10 +105,12 @@ extension Controller: NSMenuDelegate {
     blocked = true
     discovery.reset()
     heading(
-      "Unlock your pairing",
-      "Direct Screen Sharing couldn’t access its key in the login Keychain. Unlock it, then try again."
+      NSLocalizedString("Unlock your pairing", comment: ""),
+      NSLocalizedString(
+        "Direct Screen Sharing couldn’t access its key in the login Keychain. Unlock it, then try again.",
+        comment: "")
     )
-    row([button("Try Again", #selector(retryKey), primary: true)])
+    row([button(NSLocalizedString("Try Again", comment: ""), #selector(retryKey), primary: true)])
     window.makeKeyAndOrderFront(nil)
   }
   @objc func retryKey() {
@@ -132,11 +142,12 @@ extension Controller: NSMenuDelegate {
     guard pairing != nil else { return }
     NSApp.activate(ignoringOtherApps: true)
     let a = NSAlert()
-    a.messageText = "Forget this Mac?"
+    a.messageText = NSLocalizedString("Forget this Mac?", comment: "")
     a.informativeText =
-      "Sharing will stop. Forget the pairing on both Macs before setting up again."
-    a.addButton(withTitle: "Cancel")
-    a.addButton(withTitle: "Forget Mac")
+      NSLocalizedString(
+        "Sharing will stop. Forget the pairing on both Macs before setting up again.", comment: "")
+    a.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+    a.addButton(withTitle: NSLocalizedString("Forget Mac", comment: ""))
     guard a.runModal() == .alertSecondButtonReturn else { return }
     setPaused(true)
     if !idle { end(nil) }
