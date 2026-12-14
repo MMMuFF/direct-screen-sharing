@@ -84,6 +84,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var pairing: Pairing?
   var blocked = false
   var recovery = Recovery()
+  @MainActor lazy var appearance = Appearance()
+  var settingsWindow: SettingsWindow?
   var statusItem: NSStatusItem?
   var updates: Updates?
   var relaunch = RelaunchState.consume()
@@ -100,6 +102,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   var started = Date()
   var waiting = false
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    // Start as an agent so Launch Services never adds a hidden Dock icon
+    // back on reopen. Promote to a normal app by default.
+    if appearance.showInDock { NSApp.setActivationPolicy(.regular) }
+  }
   func applicationDidFinishLaunching(_ notification: Notification) {
     let bar = NSMenu()
     func submenu(_ title: String) -> NSMenu {
@@ -110,13 +117,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return menu
     }
     let main = submenu("Direct Screen Sharing")
+    main.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+      .target = self
+    main.addItem(.separator())
     updates = Updates(
       canRestart: { [weak self] in self?.safeToRestart ?? false },
       saveState: { [weak self] in self?.prepareForUpdate() })
     updates?.addItems(to: main)
     if updates != nil { main.addItem(.separator()) }
     main.addItem(
-      withTitle: "Change Mac Role…", action: #selector(choose), keyEquivalent: ","
+      withTitle: "Change Mac Role…", action: #selector(choose), keyEquivalent: ""
     ).target = self
     main.addItem(withTitle: "Forget Mac…", action: #selector(forget), keyEquivalent: "")
       .target = self
@@ -151,7 +161,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       stack.centerYAnchor.constraint(equalTo: content.centerYAnchor, constant: 5),
       stack.widthAnchor.constraint(equalToConstant: 402),
     ])
-    installMenu()
+    appearance.didChange = { [weak self] in self?.applyAppearance() }
+    applyAppearance()
     restorePairing()
     if pairing != nil {
       hiddenViewer = relaunch?.hidden ?? false
@@ -161,7 +172,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if !blocked {
       registerLogin()
       if role == nil { choose() } else { home() }
-      if pairing == nil || configuring || (relaunch == nil && NSApp.isActive) { showApp() }
+      if appearance.bothHidden && relaunch == nil && !configuring && userOpenedApp {
+        showSettings()
+      } else if pairing == nil || configuring || (relaunch == nil && NSApp.isActive) {
+        showApp()
+      }
     }
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -239,7 +254,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     discovery.reset()
     choosing = true
     configuring = false
-    heading("Which Mac is this?", "The app opens at login. You can change this in the menu bar.")
+    heading("Which Mac is this?", "The app opens at login and reconnects automatically.")
     stack.addArrangedSubview(RoleButton(.main, target: self, action: #selector(selectRole(_:))))
     stack.addArrangedSubview(
       RoleButton(.secondary, target: self, action: #selector(selectRole(_:))))
@@ -412,8 +427,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   func applicationDidBecomeActive(_ note: Notification) { refreshAccess() }
+  // A manual launch is also the way back into Settings with both icons hidden.
+  // Keep login and update launches quiet.
+  @MainActor private var userOpenedApp: Bool {
+    guard let event = NSAppleEventManager.shared().currentAppleEvent,
+      event.eventID == kAEOpenApplication
+    else { return false }
+    let reason = event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue
+    return reason != keyAELaunchedAsLogInItem && reason != keyAELaunchedAsServiceItem
+  }
+
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
+    if appearance.bothHidden { showSettings() } else { showApp() }
+    return false
+  }
+  @objc func showApp() {
+    NSApp.activate(ignoringOtherApps: true)
     relaunch = nil
     hiddenViewer = false
     if let viewer, !waiting {
@@ -430,7 +460,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       refreshAccess()
       window.makeKeyAndOrderFront(nil)
     }
-    return false
   }
   @objc func sessionAvailable() {
     if blocked { retryKey() } else { refreshAccess() }
@@ -575,8 +604,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func startSharing(_ session: Session, control: Bool) {
     waiting = false
     recovery.connected()
-    statusItem?.button?.image = NSImage(
-      systemSymbolName: "rectangle.on.rectangle.fill", accessibilityDescription: "Sharing screen")
     heading(
       control ? "Sharing with control" : "Sharing for viewing",
       "The other Mac is connected over Thunderbolt.", model: request?.info.model)
@@ -588,6 +615,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     displayDeadline = nil
     host = Host(session: session, control: control)
+    updateStatusIcon()
     host?.run()
   }
   func waitForApproval(_ peer: Peer, _ session: Session) {
@@ -633,7 +661,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let reconnecting = pairing != nil && !recovery.paused
     if let host {
       host.stop(keepDisplay: reconnecting)
-      if reconnecting { displayDeadline = ProcessInfo.processInfo.systemUptime + Self.reconnectGrace }
+      if reconnecting {
+        displayDeadline = ProcessInfo.processInfo.systemUptime + Self.reconnectGrace
+      }
     }
     host = nil
     if let viewer, reconnecting, viewer.win.isVisible, !hiddenViewer {
@@ -643,8 +673,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     viewer = nil
     request = nil
-    statusItem?.button?.image = NSImage(
-      systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Direct Screen Sharing")
+    updateStatusIcon()
     if pairing != nil {
       recovery.retry(after: Date())
       home()

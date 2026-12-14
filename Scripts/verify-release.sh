@@ -31,7 +31,10 @@ ditto -x -k "$assets/$archive" "$tmp"
 codesign --verify --deep --strict "$app"
 codesign --verify -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
 xcrun stapler validate -q "$app"
-for key in CFBundleIdentifier CFBundleVersion CFBundleShortVersionString LSMinimumSystemVersion \
+for icon in Art/*.png; do
+  cmp "$icon" "$app/Contents/Resources/${icon##*/}"
+done
+for key in CFBundleIdentifier CFBundleVersion CFBundleShortVersionString LSMinimumSystemVersion LSUIElement \
   SUEnableAutomaticChecks SUAutomaticallyUpdate SUVerifyUpdateBeforeExtraction SURequireSignedFeed \
   SUSignedFeedFailureExpirationInterval SUSendsSystemProfile SUScheduledCheckInterval; do
   sourceValue=$(plutil -extract "$key" raw Info.plist)

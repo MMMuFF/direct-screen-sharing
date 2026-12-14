@@ -27,6 +27,14 @@ Both Macs open the app at login and reconnect automatically. If the cable discon
 | Stop launching at login | Turn off **Open at Login** in the menu bar. |
 | Pair with a different Mac | Choose **Forget Mac** on both Macs first. |
 
+## Dock and menu bar
+
+Choose **Settings…** from the app menu, the menu bar icon, or the Dock icon’s shortcut menu. You can also press **Command-Comma** in Direct Screen Sharing.
+
+**Show in Dock** and **Show in menu bar** both start on. Turning either off keeps your connection running. If you hide both, reopen Direct Screen Sharing from Finder or Spotlight to get back to Settings.
+
+Under **Dock Icon**, choose **Default**, **Studio Display**, **Mac mini**, **iMac**, or **MacBook**. Each Mac remembers its own settings. The icon in Finder stays the same.
+
 ## Troubleshooting
 
 **The other Mac doesn’t appear.** Open the app on both Macs. In **System Settings → Network → Thunderbolt Bridge**, wait for an IPv4 address. Check the firewall and Local Network access. Sign in on both Macs and unlock both login Keychains.

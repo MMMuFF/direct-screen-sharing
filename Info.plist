@@ -4,10 +4,11 @@
 <key>CFBundleDisplayName</key><string>Direct Screen Sharing</string>
 <key>CFBundleExecutable</key><string>DirectScreenSharing</string>
 <key>CFBundleIdentifier</key><string>org.directscreensharing.mac</string>
-<key>CFBundleShortVersionString</key><string>0.3.1</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>App</string>
+<key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>SUEnableAutomaticChecks</key><true/>
