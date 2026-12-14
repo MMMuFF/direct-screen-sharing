@@ -19,7 +19,7 @@ final class Devices: NSView {
     self.model = model
     self.linked = linked
     super.init(frame: .zero)
-    for (x, symbol) in [(CGFloat(2), "laptopcomputer"), (CGFloat(132), model)] {
+    for (x, symbol) in [(CGFloat(2), MacFamily.current.symbol), (CGFloat(132), model)] {
       let v = NSImageView(frame: NSRect(x: x, y: 8, width: 76, height: 64))
       v.image =
         NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -84,6 +84,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var pairing: Pairing?
   var blocked = false
   var recovery = Recovery()
+  @MainActor lazy var appearance = Appearance()
+  var settingsWindow: SettingsWindow?
   var statusItem: NSStatusItem?
   var updates: Updates?
   var relaunch = RelaunchState.consume()
@@ -102,6 +104,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   var started = Date()
   var waiting = false
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    // Start as an agent so Launch Services never adds a hidden Dock icon
+    // back on reopen. Promote to a normal app by default.
+    if appearance.showInDock { NSApp.setActivationPolicy(.regular) }
+  }
   func applicationDidFinishLaunching(_ notification: Notification) {
     let bar = NSMenu()
     func submenu(_ title: String) -> NSMenu {
@@ -112,6 +119,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return menu
     }
     let main = submenu("Direct Screen Sharing")
+    main.addItem(
+      withTitle: NSLocalizedString("Settings…", comment: ""), action: #selector(showSettings),
+      keyEquivalent: ","
+    )
+    .target = self
+    main.addItem(.separator())
     updates = Updates(
       canRestart: { [weak self] in self?.safeToRestart ?? false },
       saveState: { [weak self] in self?.prepareForUpdate() })
@@ -119,7 +132,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if updates != nil { main.addItem(.separator()) }
     main.addItem(
       withTitle: NSLocalizedString("Change Mac Role…", comment: ""), action: #selector(choose),
-      keyEquivalent: ","
+      keyEquivalent: ""
     ).target = self
     main.addItem(
       withTitle: NSLocalizedString("Forget Mac…", comment: ""), action: #selector(forget),
@@ -160,7 +173,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       stack.centerYAnchor.constraint(equalTo: content.centerYAnchor, constant: 5),
       stack.widthAnchor.constraint(equalToConstant: 402),
     ])
-    installMenu()
+    appearance.didChange = { [weak self] in self?.applyAppearance() }
+    applyAppearance()
     restorePairing()
     if pairing != nil {
       hiddenViewer = relaunch?.hidden ?? false
@@ -170,7 +184,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if !blocked {
       registerLogin()
       if role == nil { choose() } else { home() }
-      if pairing == nil || configuring || (relaunch == nil && NSApp.isActive) { showApp() }
+      if appearance.bothHidden && relaunch == nil && !configuring && userOpenedApp {
+        showSettings()
+      } else if pairing == nil || configuring || (relaunch == nil && NSApp.isActive) {
+        showApp()
+      }
     }
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -238,19 +256,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     b.font = .systemFont(ofSize: 13)
     stack.addArrangedSubview(b)
   }
-  @objc func choose() {
+  @MainActor @objc func choose() {
     guard idle else { return }
     if pairing != nil {
       forget()
       guard pairing == nil else { return }
     }
+    showRoleChoice()
+  }
+  private func showRoleChoice() {
     permissionAttempt = nil
     discovery.reset()
     choosing = true
     configuring = false
     heading(
       NSLocalizedString("Which Mac is this?", comment: ""),
-      NSLocalizedString("The app opens at login. You can change this in the menu bar.", comment: "")
+      NSLocalizedString("The app opens at login and reconnects automatically.", comment: "")
     )
     stack.addArrangedSubview(RoleButton(.main, target: self, action: #selector(selectRole(_:))))
     stack.addArrangedSubview(
@@ -271,7 +292,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     waiting = false
     choosing = false
     guard let role else {
-      choose()
+      showRoleChoice()
       return
     }
     previous = discovery.peer
@@ -454,8 +475,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   func applicationDidBecomeActive(_ note: Notification) { refreshAccess() }
+  // A manual launch is also the way back into Settings with both icons hidden.
+  // Keep login and update launches quiet.
+  @MainActor private var userOpenedApp: Bool {
+    guard let event = NSAppleEventManager.shared().currentAppleEvent,
+      event.eventID == kAEOpenApplication
+    else { return false }
+    let reason = event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue
+    return reason != keyAELaunchedAsLogInItem && reason != keyAELaunchedAsServiceItem
+  }
+
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
+    if appearance.bothHidden { showSettings() } else { showApp() }
+    return false
+  }
+  @objc func showApp() {
+    NSApp.activate(ignoringOtherApps: true)
     relaunch = nil
     hiddenViewer = false
     if let viewer, !waiting {
@@ -472,12 +508,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       refreshAccess()
       window.makeKeyAndOrderFront(nil)
     }
-    return false
   }
-  @objc func sessionAvailable() {
+  @MainActor @objc func sessionAvailable() {
     if blocked { retryKey() } else { refreshAccess() }
   }
-  @objc func wake() {
+  @MainActor @objc func wake() {
     discovery.reset()
     if blocked {
       retryKey()
@@ -582,7 +617,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
     }
   }
-  func ask(_ peer: Peer, _ session: Session) {
+  @MainActor func ask(_ peer: Peer, _ session: Session) {
     if let pairing {
       guard pairing.matches(peer.info.key, role: .secondary), CGPreflightScreenCaptureAccess(),
         !pairing.control || (!viewOnly && AXIsProcessTrusted())
@@ -590,7 +625,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         end(nil)
         return
       }
-      startSharing(session, control: pairing.control)
+      startSharing(session, with: peer, control: pairing.control)
       return
     }
     window.makeKeyAndOrderFront(nil)
@@ -610,7 +645,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       button(NSLocalizedString("Pair & Allow", comment: ""), #selector(allow)),
     ])
   }
-  @objc func allow() {
+  @MainActor @objc func allow() {
     guard let session = active, let peer = request, waiting else { return }
     let enabled = control.state == .on
     guard CGPreflightScreenCaptureAccess(), !enabled || AXIsProcessTrusted() else {
@@ -620,28 +655,27 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     guard savePair(peer, control: enabled) else { return }
     if !enabled { viewOnly = true }
-    startSharing(session, control: enabled)
+    startSharing(session, with: peer, control: enabled)
   }
-  func startSharing(_ session: Session, control: Bool) {
+  @MainActor func startSharing(_ session: Session, with peer: Peer, control: Bool) {
     waiting = false
     recovery.connected()
-    statusItem?.button?.image = NSImage(
-      systemSymbolName: "rectangle.on.rectangle.fill",
-      accessibilityDescription: NSLocalizedString("Sharing screen", comment: ""))
     heading(
       control
         ? NSLocalizedString("Sharing with control", comment: "")
         : NSLocalizedString("Sharing for viewing", comment: ""),
       NSLocalizedString("The other Mac is connected over Thunderbolt.", comment: ""),
-      model: request?.info.model)
+      model: peer.info.model)
     row([button(NSLocalizedString("Pause Sharing", comment: ""), #selector(togglePause))])
     window.orderOut(nil)
     do { try session.send(Data([control ? 1 : 0])) } catch {
       end(NSLocalizedString("The viewer disconnected.", comment: ""))
       return
     }
+    appearance.connected(to: peer.info, pairing: pairing)
     displayDeadline = nil
     host = Host(session: session, control: control)
+    updateStatusIcon()
     host?.run()
   }
   func waitForApproval(_ peer: Peer, _ session: Session) {
@@ -662,6 +696,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.async {
           guard self.active === session else { return }
           guard self.savePair(peer, control: answer == Data([1])) else { return }
+          self.appearance.connected(to: peer.info, pairing: self.pairing)
           self.heading(
             NSLocalizedString("Opening display…", comment: ""), peer.info.name,
             model: peer.info.model)
@@ -710,8 +745,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     viewer = nil
     request = nil
-    statusItem?.button?.image = NSImage(
-      systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Direct Screen Sharing")
+    updateStatusIcon()
     if pairing != nil {
       recovery.retry(after: Date())
       home()

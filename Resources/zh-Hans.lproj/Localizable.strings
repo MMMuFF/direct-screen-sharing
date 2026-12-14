@@ -32,6 +32,7 @@
 "Direct Screen Sharing couldn’t access its key in the login Keychain. Unlock it, then try again." = "Direct Screen Sharing 无法读取登录钥匙串中的配对密钥。请先解锁再重试。";
 "Direct Screen Sharing — View Only" = "Direct Screen Sharing — 仅查看";
 "Disconnected" = "连接已断开";
+"Dock Icon" = "程序坞图标";
 "Done" = "完成";
 "Enable keyboard and mouse" = "启用键盘和鼠标";
 "Finish setup on the other Mac" = "请在另一台 Mac 上完成设置";
@@ -42,12 +43,14 @@
 "I’ll use this Mac to control the other one." = "用这台 Mac 控制另一台 Mac。";
 "Looking for your other Mac…" = "正在查找另一台 Mac…";
 "Main Mac" = "主机";
+"Match paired Mac" = "匹配已配对的 Mac";
 "Open Direct Screen Sharing" = "打开 Direct Screen Sharing";
 "Open Direct Screen Sharing on the other Mac and choose Main Mac." = "在另一台 Mac 上打开 Direct Screen Sharing，选择「主机」。";
 "Open Direct Screen Sharing on the other Mac and choose Secondary Mac." = "在另一台 Mac 上打开 Direct Screen Sharing，选择「副机」。";
 "Open System Settings" = "打开系统设置";
 "Open at Login" = "登录时打开";
 "Opening display…" = "正在打开显示器…";
+"Original" = "原始图标";
 "Pair & Allow" = "配对并允许";
 "Pair once to connect automatically over Thunderbolt." = "首次配对后，通过雷雳线连接时会自动重连。";
 "Pair with this Mac?" = "与这台 Mac 配对？";
@@ -58,12 +61,15 @@
 "Ready to share" = "可以共享屏幕了";
 "Reconnecting over Thunderbolt…" = "正在通过雷雳重新连接…";
 "Reconnecting…" = "正在重新连接…";
+"Reopen Direct Screen Sharing from Finder or Spotlight to return to Settings." = "从访达或聚焦重新打开 Direct Screen Sharing 即可返回设置。";
 "Restart to Update" = "重新启动以更新";
 "Resume" = "继续共享";
 "Screen capture stopped." = "屏幕采集已停止。";
 "Secondary Mac" = "副机";
 "Secondary Mac  ·  Change Role…" = "副机  ·  更改角色…";
 "Set up permissions on this Mac, then reconnect." = "请先在本机设置权限，然后重新连接。";
+"Settings" = "设置";
+"Settings…" = "设置…";
 "Share this screen" = "共享此屏幕";
 "Sharing for viewing" = "正在共享，仅可查看";
 "Sharing paused" = "共享已暂停";
@@ -72,9 +78,12 @@
 "Sharing will stop. Forget the pairing on both Macs before setting up again." = "共享将停止。重新设置前，请在两台 Mac 上分别取消配对。";
 "Sharing with control" = "正在共享，允许控制";
 "Show Remote Desktop" = "显示远程桌面";
+"Show Window" = "显示窗口";
+"Show in Dock" = "在程序坞中显示";
+"Show in menu bar" = "在菜单栏中显示";
 "Stream stopped: %@" = "画面传输中断：%@";
 "The 5K Retina mode is unavailable. Close other virtual displays and try again." = "无法使用 5K 视网膜模式，请关闭其他虚拟显示器后重试。";
-"The app opens at login. You can change this in the menu bar." = "登录时自动打开应用，可在菜单栏中更改。";
+"The app opens at login and reconnects automatically." = "登录时自动打开应用并重新连接。";
 "The connected Mac doesn’t match the saved pairing. To switch Macs, forget the old pairing first." = "当前连接的 Mac 与已配对的设备不同。如要切换，请先取消原有配对。";
 "The other Mac disconnected or stopped responding." = "另一台 Mac 已断开连接或停止响应。";
 "The other Mac ended the request. Check sharing permissions and try again." = "另一台 Mac 已结束请求，请检查共享权限后重试。";
@@ -90,6 +99,7 @@
 "Try Again" = "重试";
 "Turn on Direct Screen Sharing in System Settings. If macOS asks, choose Quit & Reopen. We’ll pick up here." = "在系统设置中开启 Direct Screen Sharing。如 macOS 提示，请选「退出并重新打开」，然后继续设置。";
 "Unlock your pairing" = "解锁配对信息";
+"Use the other Mac’s icon automatically. Choose any icon below to keep it fixed." = "自动使用另一台 Mac 的图标。选择下方任一图标即可固定使用。";
 "Use your keyboard and mouse" = "使用键盘和鼠标";
 "View only instead" = "改为仅查看";
 "Waiting for approval" = "等待副机确认";
@@ -97,4 +107,5 @@
 "Waiting for your Mac" = "正在等待另一台 Mac";
 "Which Mac is this?" = "这台 Mac 用作主机还是副机？";
 "Window" = "窗口";
+"Your icon will appear when you turn on Show in Dock." = "开启「在程序坞中显示」后即可看到图标。";
 "macOS could not create the virtual display." = "macOS 无法创建虚拟显示器。";

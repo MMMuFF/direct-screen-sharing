@@ -9,7 +9,8 @@ extension Controller {
   @objc func screenAwake() { sleeping = false }
 
   func restoreViewerMode() {
-    guard let viewer, !waiting, !sleeping, !hiddenViewer else { return }
+    guard let viewer, !waiting, !sleeping, !hiddenViewer, settingsWindow?.isKeyWindow != true
+    else { return }
     let window = viewer.win
     let available =
       window.isVisible && !window.isMiniaturized && window.screen != nil
@@ -30,7 +31,7 @@ extension Controller {
 
   var safeToRestart: Bool {
     guard !waiting, !blocked, !choosing, !configuring, reconnectWindow == nil,
-      !window.isKeyWindow, NSEvent.pressedMouseButtons == 0
+      !window.isKeyWindow, settingsWindow?.isKeyWindow != true, NSEvent.pressedMouseButtons == 0
     else { return false }
     if let host {
       return host.control.keys.isEmpty && host.control.buttons.isEmpty

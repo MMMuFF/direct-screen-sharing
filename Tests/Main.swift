@@ -107,7 +107,8 @@ func pixels() throws {
   rejects { try dec.decode(Data(repeating: 255, count: 100), into: out) }
 }
 @main struct Tests {
-  static func main() throws {
+  @MainActor static func main() throws {
+    try appearanceTests()
     signal(SIGPIPE, SIG_IGN)
     precondition(
       !Beacon(
