@@ -4,18 +4,73 @@ import OSLog
 import ServiceManagement
 
 extension Controller: NSMenuDelegate {
-  func installMenu() {
+  @MainActor @objc func showSettings() {
+    if settingsWindow == nil {
+      settingsWindow = SettingsWindow(appearance: appearance) { [weak self] in
+        self?.settingsWindow?.orderOut(nil)
+        self?.showApp()
+      }
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    settingsWindow?.makeKeyAndOrderFront(nil)
+  }
+
+  @MainActor func applyAppearance() {
+    let policy: NSApplication.ActivationPolicy = appearance.showInDock ? .regular : .accessory
+    if NSApp.activationPolicy() != policy {
+      let wasEditing = settingsWindow?.isKeyWindow == true
+      guard NSApp.setActivationPolicy(policy) else {
+        appearance.showInDock = NSApp.activationPolicy() == .regular
+        return
+      }
+      // Demoting a regular app makes macOS deactivate it asynchronously.
+      // Keep Settings in front only if the user is still editing it.
+      if wasEditing && policy == .accessory {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+          guard let self, !self.appearance.showInDock, !NSApp.isActive,
+            self.settingsWindow?.isVisible == true
+          else { return }
+          self.showSettings()
+        }
+      }
+    }
+    if appearance.showInDock {
+      let icon = appearance.resolvedIcon
+      NSApp.applicationIconImage = icon == .original ? nil : icon.image
+    }
+    if appearance.showInMenuBar {
+      if statusItem == nil { installMenu() }
+    } else if let statusItem {
+      NSStatusBar.system.removeStatusItem(statusItem)
+      self.statusItem = nil
+    }
+  }
+
+  func updateStatusIcon() {
+    statusItem?.button?.image = NSImage(
+      systemSymbolName: host == nil ? "rectangle.on.rectangle" : "rectangle.on.rectangle.fill",
+      accessibilityDescription: host == nil ? "Direct Screen Sharing" : "Sharing screen")
+  }
+
+  private func installMenu() {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    item.button?.image = NSImage(
-      systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Direct Screen Sharing")
     item.button?.toolTip = "Direct Screen Sharing"
     let menu = NSMenu()
     menu.delegate = self
     item.menu = menu
     statusItem = item
+    updateStatusIcon()
+  }
+  @MainActor func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+    let menu = NSMenu()
+    populateMenu(menu, inDock: true)
+    return menu
   }
   func menuNeedsUpdate(_ menu: NSMenu) {
     menu.removeAllItems()
+    populateMenu(menu, inDock: false)
+  }
+  @MainActor private func populateMenu(_ menu: NSMenu, inDock: Bool) {
     func add(_ title: String, _ selector: Selector) {
       menu.addItem(withTitle: title, action: selector, keyEquivalent: "").target = self
     }
@@ -43,6 +98,7 @@ extension Controller: NSMenuDelegate {
       add("Forget Mac…", #selector(forget))
     }
     menu.addItem(.separator())
+    add("Settings…", #selector(showSettings))
     let status = SMAppService.mainApp.status
     if status == .requiresApproval {
       add("Approve Login Item…", #selector(loginSettings))
@@ -55,8 +111,10 @@ extension Controller: NSMenuDelegate {
       menu.addItem(.separator())
       updates.addItems(to: menu)
     }
-    menu.addItem(.separator())
-    add("Quit Direct Screen Sharing", #selector(quit))
+    if !inDock {
+      menu.addItem(.separator())
+      add("Quit Direct Screen Sharing", #selector(quit))
+    }
   }
   @objc func selectScale(_ item: NSMenuItem) {
     guard let host, host.display != 0, item.tag == Int(host.display),
@@ -66,10 +124,6 @@ extension Controller: NSMenuDelegate {
     if CGDisplaySetDisplayMode(host.display, mode, nil) != .success { NSSound.beep() }
   }
   @objc func quit() { NSApp.terminate(nil) }
-  @objc func showApp() {
-    NSApp.activate(ignoringOtherApps: true)
-    _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
-  }
   @objc func loginSettings() { SMAppService.openSystemSettingsLoginItems() }
   func registerLogin() {
     guard role != nil, !UserDefaults.standard.bool(forKey: "loginOptOut") else { return }
@@ -105,7 +159,7 @@ extension Controller: NSMenuDelegate {
     UserDefaults.standard.set(paused, forKey: "paused")
     if !paused { recovery.connected() }
   }
-  func restorePairing() {
+  @MainActor func restorePairing() {
     do {
       pairing = try store.load()
       if let pairing {
@@ -114,6 +168,8 @@ extension Controller: NSMenuDelegate {
         role = pairing.role
         viewOnly = !pairing.control
         recovery.paused = UserDefaults.standard.bool(forKey: "paused")
+      } else {
+        appearance.forgetPairedMac()
       }
       blocked = false
     } catch { keychainError() }
@@ -128,7 +184,7 @@ extension Controller: NSMenuDelegate {
     row([button("Try Again", #selector(retryKey), primary: true)])
     window.makeKeyAndOrderFront(nil)
   }
-  @objc func retryKey() {
+  @MainActor @objc func retryKey() {
     restorePairing()
     if !blocked {
       registerLogin()
@@ -153,7 +209,7 @@ extension Controller: NSMenuDelegate {
       return false
     }
   }
-  @objc func forget() {
+  @MainActor @objc func forget() {
     guard pairing != nil else { return }
     NSApp.activate(ignoringOtherApps: true)
     let a = NSAlert()
@@ -170,6 +226,7 @@ extension Controller: NSMenuDelegate {
       return
     }
     pairing = nil
+    appearance.forgetPairedMac()
     discovery.reset()
     discovery.identity = Curve25519.KeyAgreement.PrivateKey()
     recovery = Recovery()
