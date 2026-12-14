@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Metal
 import OSLog
 import QuartzCore
@@ -105,11 +106,25 @@ final class Surface: NSView {
     }
   }
   func input(_ e: NSEvent) -> NSEvent? {
-    guard canControl, e.window == window else { return e }
+    guard canControl, let window else { return e }
+    let keyboard = e.type == .keyDown || e.type == .keyUp || e.type == .flagsChanged
+    guard
+      e.window == window
+        || (keyboard && window.firstResponder === self && e.window == nil && window.isKeyWindow
+          && NSApp.isActive)
+    else { return e }
     var m = Input(kind: .move)
     switch e.type {
     case .keyDown, .keyUp, .flagsChanged:
-      guard window?.isKeyWindow == true else { return e }
+      guard window.isKeyWindow, NSApp.isActive, window.attachedSheet == nil,
+        NSApp.modalWindow == nil
+      else { return e }
+      if e.type != .flagsChanged,
+        let shortcut = RemoteShortcut.alternate(e.keyCode, e.modifierFlags)
+      {
+        if e.type == .keyDown && !e.isARepeat { shortcut.messages.forEach { send($0) } }
+        return nil
+      }
       if e.modifierFlags.contains(.command)
         && ([12, 13].contains(e.keyCode) || (e.keyCode == 3 && e.modifierFlags.contains(.control)))
       {
@@ -136,7 +151,11 @@ final class Surface: NSView {
         m.dy = e.deltaY
         switch e.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-          window?.makeKeyAndOrderFront(nil)
+          // The local monitor consumes mouseDown before AppKit dispatches it.
+          // Restore normal click-to-focus behavior in a background window.
+          if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+          window.makeKeyAndOrderFront(nil)
+          window.makeFirstResponder(self)
           buttons.insert(button)
           m.kind = .down
           m.clicks = min(32, e.clickCount)
@@ -191,7 +210,31 @@ final class Viewer: NSObject, NSWindowDelegate {
     }
     surface.start()
   }
-  func windowDidResignKey(_ note: Notification) {
+  private var hotKeyToken: UnsafeMutableRawPointer?
+  private func restoreLocalKeys() {
+    if let token = hotKeyToken {
+      PopSymbolicHotKeyMode(token)
+      hotKeyToken = nil
+    }
+  }
+  func windowDidBecomeKey(_ note: Notification) { focusViewer() }
+  func focusViewer() {
+    guard win.isKeyWindow, NSApp.isActive, surface.canControl, win.attachedSheet == nil,
+      NSApp.modalWindow == nil, win.contentView === surface
+    else { return }
+    win.makeFirstResponder(surface)
+    refreshShortcuts()
+  }
+  func refreshShortcuts() {
+    restoreLocalKeys()
+    guard UserDefaults.standard.bool(forKey: "forwardSystemShortcuts"), win.isKeyWindow,
+      NSApp.isActive, surface.canControl, AXIsProcessTrusted()
+    else { return }
+    hotKeyToken = PushSymbolicHotKeyMode(UInt32(kHIHotKeyModeAllDisabledExceptUniversalAccess))
+  }
+  func windowDidResignKey(_ note: Notification) { releaseFocus() }
+  func releaseFocus() {
+    restoreLocalKeys()
     surface.buttons.removeAll()
     surface.send(Input(kind: .release))
   }
@@ -206,6 +249,7 @@ final class Viewer: NSObject, NSWindowDelegate {
     let app = Controller.shared
     guard app.viewer === self, !app.hiddenViewer, win.isVisible else { return }
     app.viewerMode.completed(fullscreen: fullscreen)
+    focusViewer()
   }
   func windowDidMiniaturize(_ note: Notification) { surface.presenter?.resize(nil) }
   func windowDidDeminiaturize(_ note: Notification) { surface.updateViewport() }
@@ -222,6 +266,7 @@ final class Viewer: NSObject, NSWindowDelegate {
     }
   }
   func stop(keepingWindow: Bool = false) {
+    restoreLocalKeys()
     if let monitor { NSEvent.removeMonitor(monitor) }
     win.delegate = nil
     surface.presenter?.stop()
