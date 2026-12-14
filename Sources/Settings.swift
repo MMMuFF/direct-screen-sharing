@@ -36,10 +36,19 @@ private struct SettingsView: View {
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(.separator, lineWidth: 0.5))
 
       VStack(alignment: .leading, spacing: 10) {
-        Text("Dock Icon").font(.headline)
+        HStack {
+          Text("Dock Icon").font(.headline)
+          Spacer()
+          Toggle("Match paired Mac", isOn: $appearance.automatic)
+            .toggleStyle(.checkbox)
+            .help("Use the other Mac’s icon automatically. Choose any icon below to keep it fixed.")
+        }
+        .frame(minHeight: 20)
         HStack(spacing: 6) {
           ForEach(DockIcon.allCases, id: \.self) { icon in
-            IconButton(icon: icon, selected: icon == appearance.icon) { appearance.icon = icon }
+            IconButton(icon: icon, selected: icon == appearance.resolvedIcon) {
+              appearance.icon = icon
+            }
           }
         }
         .accessibilityElement(children: .contain)

@@ -33,7 +33,9 @@ Choose **Settings…** from the app menu, the menu bar icon, or the Dock icon’
 
 **Show in Dock** and **Show in menu bar** both start on. Turning either off keeps your connection running. If you hide both, reopen Direct Screen Sharing from Finder or Spotlight to get back to Settings.
 
-Under **Dock Icon**, choose **Default**, **Studio Display**, **Mac mini**, **iMac**, or **MacBook**. Each Mac remembers its own settings. The icon in Finder stays the same.
+**Match paired Mac** starts on. Pair a MacBook with a Mac mini and each Dock shows the other computer. The icon stays in place while the cable is unplugged. MacBook, Mac mini, and iMac are recognized automatically. Other models use the original app icon.
+
+Click any icon to keep it fixed, including **Studio Display**. Turn **Match paired Mac** back on to resume automatic matching. Each Mac remembers its own choice. The icon in Finder stays the same.
 
 ## Troubleshooting
 

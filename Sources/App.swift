@@ -19,7 +19,7 @@ final class Devices: NSView {
     self.model = model
     self.linked = linked
     super.init(frame: .zero)
-    for (x, symbol) in [(CGFloat(2), "laptopcomputer"), (CGFloat(132), model)] {
+    for (x, symbol) in [(CGFloat(2), MacFamily.current.symbol), (CGFloat(132), model)] {
       let v = NSImageView(frame: NSRect(x: x, y: 8, width: 76, height: 64))
       v.image =
         NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -244,12 +244,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     b.font = .systemFont(ofSize: 13)
     stack.addArrangedSubview(b)
   }
-  @objc func choose() {
+  @MainActor @objc func choose() {
     guard idle else { return }
     if pairing != nil {
       forget()
       guard pairing == nil else { return }
     }
+    showRoleChoice()
+  }
+  private func showRoleChoice() {
     permissionAttempt = nil
     discovery.reset()
     choosing = true
@@ -274,7 +277,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     waiting = false
     choosing = false
     guard let role else {
-      choose()
+      showRoleChoice()
       return
     }
     previous = discovery.peer
@@ -461,10 +464,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       window.makeKeyAndOrderFront(nil)
     }
   }
-  @objc func sessionAvailable() {
+  @MainActor @objc func sessionAvailable() {
     if blocked { retryKey() } else { refreshAccess() }
   }
-  @objc func wake() {
+  @MainActor @objc func wake() {
     discovery.reset()
     if blocked {
       retryKey()
@@ -567,7 +570,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
     }
   }
-  func ask(_ peer: Peer, _ session: Session) {
+  @MainActor func ask(_ peer: Peer, _ session: Session) {
     if let pairing {
       guard pairing.matches(peer.info.key, role: .secondary), CGPreflightScreenCaptureAccess(),
         !pairing.control || (!viewOnly && AXIsProcessTrusted())
@@ -575,7 +578,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         end(nil)
         return
       }
-      startSharing(session, control: pairing.control)
+      startSharing(session, with: peer, control: pairing.control)
       return
     }
     window.makeKeyAndOrderFront(nil)
@@ -589,7 +592,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     stack.addArrangedSubview(control)
     row([button("Decline", #selector(cancel)), button("Pair & Allow", #selector(allow))])
   }
-  @objc func allow() {
+  @MainActor @objc func allow() {
     guard let session = active, let peer = request, waiting else { return }
     let enabled = control.state == .on
     guard CGPreflightScreenCaptureAccess(), !enabled || AXIsProcessTrusted() else {
@@ -599,20 +602,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     guard savePair(peer, control: enabled) else { return }
     if !enabled { viewOnly = true }
-    startSharing(session, control: enabled)
+    startSharing(session, with: peer, control: enabled)
   }
-  func startSharing(_ session: Session, control: Bool) {
+  @MainActor func startSharing(_ session: Session, with peer: Peer, control: Bool) {
     waiting = false
     recovery.connected()
     heading(
       control ? "Sharing with control" : "Sharing for viewing",
-      "The other Mac is connected over Thunderbolt.", model: request?.info.model)
+      "The other Mac is connected over Thunderbolt.", model: peer.info.model)
     row([button("Pause Sharing", #selector(togglePause))])
     window.orderOut(nil)
     do { try session.send(Data([control ? 1 : 0])) } catch {
       end("The viewer disconnected.")
       return
     }
+    appearance.connected(to: peer.info, pairing: pairing)
     displayDeadline = nil
     host = Host(session: session, control: control)
     updateStatusIcon()
@@ -631,6 +635,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.async {
           guard self.active === session else { return }
           guard self.savePair(peer, control: answer == Data([1])) else { return }
+          self.appearance.connected(to: peer.info, pairing: self.pairing)
           self.heading("Opening display…", peer.info.name, model: peer.info.model)
           self.row([self.button("Cancel", #selector(self.cancel))])
           do {

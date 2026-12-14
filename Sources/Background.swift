@@ -35,7 +35,8 @@ extension Controller: NSMenuDelegate {
       }
     }
     if appearance.showInDock {
-      NSApp.applicationIconImage = appearance.icon == .original ? nil : appearance.icon.image
+      let icon = appearance.resolvedIcon
+      NSApp.applicationIconImage = icon == .original ? nil : icon.image
     }
     if appearance.showInMenuBar {
       if statusItem == nil { installMenu() }
@@ -133,7 +134,7 @@ extension Controller: NSMenuDelegate {
     UserDefaults.standard.set(paused, forKey: "paused")
     if !paused { recovery.connected() }
   }
-  func restorePairing() {
+  @MainActor func restorePairing() {
     do {
       pairing = try store.load()
       if let pairing {
@@ -142,6 +143,8 @@ extension Controller: NSMenuDelegate {
         role = pairing.role
         viewOnly = !pairing.control
         recovery.paused = UserDefaults.standard.bool(forKey: "paused")
+      } else {
+        appearance.forgetPairedMac()
       }
       blocked = false
     } catch { keychainError() }
@@ -156,7 +159,7 @@ extension Controller: NSMenuDelegate {
     row([button("Try Again", #selector(retryKey), primary: true)])
     window.makeKeyAndOrderFront(nil)
   }
-  @objc func retryKey() {
+  @MainActor @objc func retryKey() {
     restorePairing()
     if !blocked {
       registerLogin()
@@ -181,7 +184,7 @@ extension Controller: NSMenuDelegate {
       return false
     }
   }
-  @objc func forget() {
+  @MainActor @objc func forget() {
     guard pairing != nil else { return }
     NSApp.activate(ignoringOtherApps: true)
     let a = NSAlert()
@@ -198,6 +201,7 @@ extension Controller: NSMenuDelegate {
       return
     }
     pairing = nil
+    appearance.forgetPairedMac()
     discovery.reset()
     discovery.identity = Curve25519.KeyAgreement.PrivateKey()
     recovery = Recovery()

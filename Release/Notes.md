@@ -1,8 +1,8 @@
-Choose where Direct Screen Sharing appears on each Mac. Open **Settings…** with **⌘,** to show the app in the Dock, the menu bar, both, or neither. Both start on.
+Your Dock now shows the Mac at the other end of the cable. Pair a MacBook with a Mac mini and the MacBook shows the mini, while the mini shows the laptop.
 
-Pick a new Dock icon from four miniature devices — Studio Display, Mac mini, iMac, and MacBook — or keep the original. Changes take effect immediately and carry over when you restart.
+Direct Screen Sharing recognizes MacBook, Mac mini, and iMac automatically. It remembers the icon across restarts and while disconnected. Other models use the original icon.
 
-If you hide both icons, reopen Direct Screen Sharing from Finder or Spotlight to get back to Settings.
+Already picked an icon? Your choice stays in place. Open **Settings…** with **⌘,** and turn on **Match paired Mac** to switch to automatic matching. Update both Macs for the best results.
 
 **Already paired?** Your Macs update automatically when the session is idle. You can also choose **Check for Updates…** from the menu bar.
 
