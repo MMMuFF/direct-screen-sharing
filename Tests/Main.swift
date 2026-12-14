@@ -108,6 +108,7 @@ func pixels() throws {
 }
 @main struct Tests {
   static func main() throws {
+    testHiDPI()
     signal(SIGPIPE, SIG_IGN)
     precondition(
       !Beacon(
