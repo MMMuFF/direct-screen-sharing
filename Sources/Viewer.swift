@@ -72,8 +72,11 @@ final class Surface: NSView {
             let state = Controller.shared.relaunch
             Controller.shared.relaunch = nil
             if !Controller.shared.hiddenViewer {
+              let settings = Controller.shared.settingsWindow
               if !self.resuming {
-                if state?.background == true {
+                if let settings, settings.isKeyWindow {
+                  self.window?.order(.below, relativeTo: settings.windowNumber)
+                } else if state?.background == true {
                   self.window?.orderFront(nil)
                 } else {
                   self.window?.makeKeyAndOrderFront(nil)
@@ -82,7 +85,7 @@ final class Surface: NSView {
               self.window?.makeFirstResponder(self)
               self.needsLayout = true
               self.layoutSubtreeIfNeeded()
-              if !self.resuming && state?.background != true {
+              if !self.resuming && state?.background != true && settings?.isKeyWindow != true {
                 NSApp.activate(ignoringOtherApps: true)
               }
               Controller.shared.viewerMode.restore()
@@ -110,6 +113,7 @@ final class Surface: NSView {
     switch e.type {
     case .keyDown, .keyUp, .flagsChanged:
       guard window?.isKeyWindow == true else { return e }
+      if Appearance.isSettingsShortcut(e) { return e }
       if e.modifierFlags.contains(.command)
         && ([12, 13].contains(e.keyCode) || (e.keyCode == 3 && e.modifierFlags.contains(.control)))
       {
