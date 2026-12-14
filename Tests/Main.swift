@@ -110,7 +110,8 @@ func pixels(_ desktop: Desktop = .standard) throws {
   rejects { try dec.decode(Data(repeating: 255, count: 100), into: out) }
 }
 @main struct Tests {
-  static func main() throws {
+  @MainActor static func main() throws {
+    try appearanceTests()
     try testDesktop()
     signal(SIGPIPE, SIG_IGN)
     precondition(

@@ -1,6 +1,49 @@
 import AppKit
 import CryptoKit
+import IOKit
 import SystemConfiguration
+
+// Read the hardware once. A computer name is editable and a MacBook's main
+// screen can be an external display. Neither identifies the machine.
+enum MacFamily: String {
+  case macBook, macMini, iMac, other
+
+  init(product: String) {
+    let name = product.lowercased().filter { !$0.isWhitespace }
+    if name.hasPrefix("macbook") {
+      self = .macBook
+    } else if name.hasPrefix("macmini") {
+      self = .macMini
+    } else if name.hasPrefix("imac") {
+      self = .iMac
+    } else {
+      self = .other
+    }
+  }
+
+  static let current: MacFamily = {
+    let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
+    guard entry != 0 else { return .other }
+    defer { IOObjectRelease(entry) }
+    for key in ["product-name", "product-description"] {
+      let value = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?
+        .takeRetainedValue()
+      if let data = value as? Data {
+        let family = MacFamily(product: String(decoding: data.prefix { $0 != 0 }, as: UTF8.self))
+        if family != .other { return family }
+      }
+    }
+    return .other
+  }()
+
+  var symbol: String {
+    switch self {
+    case .macBook: "laptopcomputer"
+    case .macMini: "macmini"
+    case .iMac, .other: "desktopcomputer"
+    }
+  }
+}
 
 struct Beacon: Codable, Equatable {
   let role: Role
@@ -11,6 +54,17 @@ struct Beacon: Codable, Equatable {
   let key: Data
   var tiles: Int? = nil
   var matchDisplay: Bool? = nil
+  // Keep the old symbol for older peers. Only a broad family goes over the
+  // cable. An unknown future value must not prevent pairing or load an asset.
+  var family: String? = nil
+  var macFamily: MacFamily {
+    if let family { return MacFamily(rawValue: family) ?? .other }
+    switch model {
+    case "macmini": return .macMini
+    case "laptopcomputer": return .macBook
+    default: return .other
+    }
+  }
   var valid: Bool {
     service == "DSS4" && key.count == 32 && !name.isEmpty && name.count <= 64
       && name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
@@ -19,14 +73,10 @@ struct Beacon: Codable, Equatable {
   static func local(_ key: Data, role: Role, ready: Bool) -> Beacon {
     let raw = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "Mac"
     let name = String(raw.components(separatedBy: .controlCharacters).joined().prefix(64))
-    let model =
-      name.localizedCaseInsensitiveContains("Mac mini")
-      ? "macmini"
-      : (CGDisplayIsBuiltin(CGMainDisplayID()) != 0
-        || name.localizedCaseInsensitiveContains("MacBook") ? "laptopcomputer" : "desktopcomputer")
+    let family = MacFamily.current
     return Beacon(
-      role: role, ready: ready, service: "DSS4", name: name.isEmpty ? "Mac" : name, model: model,
-      key: key, tiles: 1, matchDisplay: true)
+      role: role, ready: ready, service: "DSS4", name: name.isEmpty ? "Mac" : name,
+      model: family.symbol, key: key, tiles: 1, matchDisplay: true, family: family.rawValue)
   }
 }
 
